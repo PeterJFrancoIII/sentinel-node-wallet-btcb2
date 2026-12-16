@@ -370,6 +370,25 @@ public final class WalletLinkClient: @unchecked Sendable {
         return response
     }
 
+    /// Fetches a read-only, non-authoritative synthetic regtest trade-preview envelope via
+    /// `POST /api/v1/wallet-link/trade-preview` (`INT-03R`) using exact 3-field request
+    /// (`protocol`, `pairing_id`, `request_id`) and wallet bearer credential only.
+    public func fetchTradePreview(
+        origin: String,
+        pairingId: String,
+        requestId: String,
+        deviceCredential: String
+    ) async throws -> (envelope: TradePreviewEnvelopeV1, canonicalIntentJSON: String, computedIntentSHA256: String, fullEnvelopeSHA256: String) {
+        let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/trade-preview")
+        let req = WalletLinkTradePreviewRequest(
+            protocolId: TradePreviewConstants.protocolId,
+            pairingId: pairingId,
+            requestId: requestId
+        )
+        let data = try await postJSON(url: url, body: req, deviceCredential: deviceCredential)
+        return try TradePreviewEnvelopeV1.decodeStrict(from: data)
+    }
+
     private func postJSON<Body: Encodable>(
         url: URL,
         body: Body,

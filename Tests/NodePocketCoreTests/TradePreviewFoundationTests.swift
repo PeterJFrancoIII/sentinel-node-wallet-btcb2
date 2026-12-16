@@ -4,200 +4,275 @@ import Foundation
 
 final class TradePreviewFoundationTests: XCTestCase {
     private static let btcb2Anchor = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
-    private static let btcAnchor = "9988776655443322110099887766554433221100998877665544332211009988"
+    private static let btcAnchor = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+    private static let expectedGoldenIntentSHA256 = "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652"
 
-    func testRecursiveRFC8785CanonicalizationAndDigest() throws {
-        let raw = Data("""
-        {
-          "z_outer": 42,
-          "a_nested": {
-            "b": "two",
-            "a": 1000
-          }
-        }
-        """.utf8)
-        let (canonical, digest) = try TradePreviewCanonicalJSON.canonicalizeAndDigest(rawJSON: raw)
-        XCTAssertEqual(canonical, "{\"a_nested\":{\"a\":1000,\"b\":\"two\"},\"z_outer\":42}")
-        XCTAssertEqual(digest.count, 64)
-
-        // Different whitespace/key ordering produces identical canonical JSON & digest
-        let reordered = Data("{\"a_nested\":{\"a\":1000,\"b\":\"two\"},\"z_outer\":42}".utf8)
-        let (canonical2, digest2) = try TradePreviewCanonicalJSON.canonicalizeAndDigest(rawJSON: reordered)
-        XCTAssertEqual(canonical, canonical2)
-        XCTAssertEqual(digest, digest2)
+    /// Exact published `envelope` from Exchange `evidence/int03_trade_preview_v1_golden_fixture.json`
+    /// (commit `894c38031e8462c15eedaef99007f36f40eea007`, file SHA-256 `a60dae0baac8b2f7850d5b9a252dcc8a090949fbd50c12775a4ee3cf04e7aea8`).
+    private static let goldenEnvelopeJSON = """
+    {
+      "account_ref": "acctref_maker_synth_0001",
+      "authoritative": false,
+      "btc_chain_instance_id": "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39",
+      "btc_leg_disclosure": "BTC leg requires an independent supported BTC wallet; Knots Wallet controls BTCB2 only and BTC verification is unavailable unless independently evidenced.",
+      "btcb2_chain_instance_id": "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b",
+      "expires_at_ms": 1765700300000,
+      "intent": {
+        "authorized_btc_funder_spks": [
+          "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+        ],
+        "authorized_btcb2_funder_spks": [
+          "0014fc7250a211deddc70ee5a2738de5f07817351cef"
+        ],
+        "btc_claim_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+        "btc_claim_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "btc_expected_deadline_unix_s": 1765706400,
+        "btc_max_fee_cumulative_sats": 3000,
+        "btc_max_fee_per_phase_sats": 1500,
+        "btc_recovery_reserve_sats": 2000,
+        "btc_refund_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        "btc_refund_locktime_blocks": 180,
+        "btc_refund_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "btcb2_claim_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        "btcb2_claim_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "btcb2_expected_deadline_unix_s": 1765710000,
+        "btcb2_max_fee_cumulative_sats": 3000,
+        "btcb2_max_fee_per_phase_sats": 1500,
+        "btcb2_recovery_reserve_sats": 2000,
+        "btcb2_refund_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+        "btcb2_refund_locktime_blocks": 250,
+        "btcb2_refund_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "hashlock_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "maker_id": "acctref_maker_synth_0001",
+        "market_id": "BTCB2-BTC",
+        "policy_version": "SENTINEL_HTLC_INTENT_POLICY_V1",
+        "qty": {
+          "base_atomic": 50000000,
+          "price_ticks": 1000,
+          "qty_lots": 5,
+          "quote_atomic": 5000
+        },
+        "settlement_id": "synth-settle-int03-0001",
+        "taker_id": "acctref_taker_synth_0002"
+      },
+      "intent_sha256": "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652",
+      "mode": "REGTEST_FIXTURE_ONLY",
+      "network": "regtest",
+      "operation": "trade.preview",
+      "origin": "https://localhost:18443",
+      "pairing_id": "pair_int03_synth_0001",
+      "participant_role": "maker",
+      "protocol": "sentinel-wallet-link/v1",
+      "request_id": "req_int03_preview_0001"
     }
+    """
 
-    func testStrictParserRejectsNestedDuplicatesFloatsAndIntegerOverflow() throws {
-        // Nested duplicate key
-        let dupNested = Data("{\"outer\":{\"k\":1,\"k\":2}}".utf8)
-        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: dupNested)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .duplicateJSONKey("k"))
-        }
+    func testExchangePublishedGoldenFixtureExactConformanceAndRealClockExpiry() throws {
+        let (env, canonicalIntent, computedDigest, fullEnvDigest) = try TradePreviewEnvelopeV1.decodeStrict(
+            from: Data(Self.goldenEnvelopeJSON.utf8)
+        )
+        XCTAssertEqual(computedDigest, Self.expectedGoldenIntentSHA256)
+        XCTAssertEqual(env.intentSHA256, Self.expectedGoldenIntentSHA256)
+        XCTAssertEqual(fullEnvDigest.count, 64)
+        XCTAssertTrue(canonicalIntent.hasPrefix("{\"authorized_btc_funder_spks\":"))
 
-        // Floating-point forbidden
-        let floatNum = Data("{\"amount\":1.5}".utf8)
-        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: floatNum)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .floatingPointForbidden("1.5"))
-        }
-
-        let sciNum = Data("{\"amount\":1e5}".utf8)
-        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: sciNum)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .floatingPointForbidden("1e5"))
-        }
-
-        // Integer > 2^53 - 1 forbidden
-        let overflowNum = Data("{\"amount\":9007199254740992}".utf8)
-        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: overflowNum)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .integerOverflow("9007199254740992"))
-        }
-
-        // Negative integer forbidden
-        let negNum = Data("{\"amount\":-1}".utf8)
-        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: negNum)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .integerOverflow("-1"))
-        }
-
-        // Exact 2^53 - 1 accepted
-        let maxSafe = Data("{\"amount\":9007199254740991}".utf8)
-        let parsed = try TradePreviewCanonicalJSON.parseStrict(from: maxSafe)
-        XCTAssertEqual(TradePreviewCanonicalJSON.canonicalJSONString(for: parsed), "{\"amount\":9007199254740991}")
-    }
-
-    func testEnvelopeHeaderValidationAndNegativeCases() throws {
-        let intentRaw = Data("{\"btcb2_sats\":100000,\"btc_sats\":50000}".utf8)
-        let (_, intentDigest) = try TradePreviewCanonicalJSON.canonicalizeAndDigest(rawJSON: intentRaw)
-        let now: Int64 = 1_765_000_000_000
-
-        func makeHeader(
-            mode: String = TradePreviewConstants.modeRegtestFixtureOnly,
-            network: String = "regtest",
-            origin: String = "https://localhost:18443",
-            pairingId: String = "pair_001",
-            accountRef: String = "acctref_001",
-            role: TradePreviewParticipantRole = .maker,
-            btcb2Id: String = Self.btcb2Anchor,
-            btcId: String = Self.btcAnchor,
-            expiresAtMs: Int64 = now + 60_000,
-            digest: String = intentDigest
-        ) -> TradePreviewEnvelopeHeader {
-            TradePreviewEnvelopeHeader(
-                mode: mode,
-                requestId: "req_preview_001",
-                pairingId: pairingId,
-                accountRef: accountRef,
-                origin: origin,
-                network: network,
-                expiresAtMs: expiresAtMs,
-                participantRole: role,
-                btcb2ChainInstanceId: btcb2Id,
-                btcChainInstanceId: btcId,
-                intentSHA256: digest
-            )
-        }
-
-        // Valid envelope succeeds
-        let canonical = try makeHeader().validate(
+        // 1. Fixed historical test clock (now < expires_at_ms) PASSES
+        try env.validate(
             expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
+            expectedPairingId: "pair_int03_synth_0001",
+            expectedAccountRef: "acctref_maker_synth_0001",
             expectedRole: .maker,
             expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
             expectedBTCChainInstanceId: Self.btcAnchor,
-            rawIntentJSON: intentRaw,
-            nowMs: now
+            computedIntentSHA256: computedDigest,
+            nowMs: 1_765_700_200_000
         )
-        XCTAssertEqual(canonical, "{\"btc_sats\":50000,\"btcb2_sats\":100000}")
 
-        // Tampered intent rejected via digestMismatch
-        let tamperedIntent = Data("{\"btcb2_sats\":100001,\"btc_sats\":50000}".utf8)
-        XCTAssertThrowsError(try makeHeader().validate(
-            expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
-            expectedRole: .maker,
-            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
-            rawIntentJSON: tamperedIntent,
-            nowMs: now
-        )) { err in
-            guard case .digestMismatch = err as? TradePreviewError else {
-                return XCTFail("Expected digestMismatch, got \(err)")
-            }
-        }
-
-        // Same chain_instance_id for BTCB2 and BTC rejected (no invented common chain)
-        XCTAssertThrowsError(try makeHeader(btcb2Id: Self.btcb2Anchor, btcId: Self.btcb2Anchor).validate(
-            expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
-            expectedRole: .maker,
-            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
-            rawIntentJSON: intentRaw,
-            nowMs: now
-        )) { err in
-            XCTAssertEqual(err as? TradePreviewError, .sameChainAnchorForbidden)
-        }
-
-        // Wrong role, wrong network, expired all rejected
-        XCTAssertThrowsError(try makeHeader(role: .taker).validate(
-            expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
-            expectedRole: .maker,
-            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
-            rawIntentJSON: intentRaw,
-            nowMs: now
-        ))
-        XCTAssertThrowsError(try makeHeader(network: "mainnet").validate(
-            expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
-            expectedRole: .maker,
-            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
-            rawIntentJSON: intentRaw,
-            nowMs: now
-        ))
-        XCTAssertThrowsError(try makeHeader(expiresAtMs: now - 1).validate(
-            expectedOrigin: "https://localhost:18443",
-            expectedPairingId: "pair_001",
-            expectedAccountRef: "acctref_001",
-            expectedRole: .maker,
-            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
-            rawIntentJSON: intentRaw,
-            nowMs: now
-        ))
-    }
-
-    func testIdempotencyCacheAndDisplayModelSafetyInvariants() throws {
-        let cache = TradePreviewIdempotencyCache()
-        let digestA = String(repeating: "a", count: 64)
-        let digestB = String(repeating: "b", count: 64)
-
-        XCTAssertEqual(try cache.recordOrVerify(requestId: "req_1", intentSHA256: digestA), .acceptedNew)
-        XCTAssertEqual(try cache.recordOrVerify(requestId: "req_1", intentSHA256: digestA), .idempotentDuplicate)
-        XCTAssertThrowsError(try cache.recordOrVerify(requestId: "req_1", intentSHA256: digestB)) { err in
-            XCTAssertEqual(err as? TradePreviewError, .idempotencyConflict(requestId: "req_1"))
-        }
-
-        let display = TradePreviewDisplayModel(
-            requestId: "req_1",
-            pairingId: "pair_1",
-            accountRef: "acctref_1",
-            origin: "https://localhost:18443",
-            participantRole: .maker,
-            btcb2ChainInstanceId: Self.btcb2Anchor,
-            btcChainInstanceId: Self.btcAnchor,
-            btcb2AmountSats: 100_000,
-            btcAmountSats: 50_000,
-            btcb2FeeCapSats: 2_000,
-            btcFeeCapSats: 2_000,
-            btcb2DeadlineLabel: "height 250",
-            btcDeadlineLabel: "height 180",
-            intentSHA256: digestA,
-            expiresAtMs: 1_893_456_000_000
-        )
+        // 2. Display model preserves non-authoritative & BTC-leg-external invariants
+        let display = env.toDisplayModel()
+        XCTAssertEqual(display.btcb2AmountSats, 50_000_000)
+        XCTAssertEqual(display.btcAmountSats, 5_000)
         XCTAssertEqual(display.modeBanner, "REGTEST_FIXTURE_ONLY")
         XCTAssertTrue(display.independentBTCWalletRequired)
         XCTAssertFalse(display.btcVerificationAvailable)
         XCTAssertFalse(display.canSignOrBroadcast)
+
+        // 3. Exact boundary now == expires_at_ms REJECTED fail-closed
+        XCTAssertThrowsError(try env.validate(
+            expectedOrigin: "https://localhost:18443",
+            expectedPairingId: "pair_int03_synth_0001",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            expectedBTCChainInstanceId: Self.btcAnchor,
+            computedIntentSHA256: computedDigest,
+            nowMs: 1_765_700_300_000
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .expired)
+        }
+
+        // 4. Real current wall-clock time REJECTS historical golden fixture as expired
+        XCTAssertThrowsError(try env.validate(
+            expectedOrigin: "https://localhost:18443",
+            expectedPairingId: "pair_int03_synth_0001",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            expectedBTCChainInstanceId: Self.btcAnchor,
+            computedIntentSHA256: computedDigest
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .expired)
+        }
+    }
+
+    func testInvalidEconomicTermsRejectedEvenWithRecomputedDigest() throws {
+        func mutateIntentAndRecomputeDigest(_ mutator: (String) -> String) throws {
+            let mutatedRaw = mutator(Self.goldenEnvelopeJSON)
+            // Compute new digest of mutated intent and inject into envelope so digest check passes
+            let ast = try TradePreviewCanonicalJSON.parseStrict(from: Data(mutatedRaw.utf8))
+            guard case .object(let members) = ast,
+                  let intentVal = members.first(where: { $0.key == "intent" })?.value else {
+                XCTFail("Missing intent")
+                return
+            }
+            let newDigest = TradePreviewCanonicalJSON.sha256Hex(ofCanonicalString: TradePreviewCanonicalJSON.canonicalJSONString(for: intentVal))
+            let withNewDigest = mutatedRaw.replacingOccurrences(of: Self.expectedGoldenIntentSHA256, with: newDigest)
+            let (env, _, computed, _) = try TradePreviewEnvelopeV1.decodeStrict(from: Data(withNewDigest.utf8))
+            XCTAssertEqual(computed, newDigest)
+            try env.validate(
+                expectedOrigin: "https://localhost:18443",
+                expectedPairingId: "pair_int03_synth_0001",
+                expectedAccountRef: "acctref_maker_synth_0001",
+                expectedRole: .maker,
+                expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+                expectedBTCChainInstanceId: Self.btcAnchor,
+                computedIntentSHA256: computed,
+                nowMs: 1_765_700_200_000
+            )
+        }
+
+        // 1. Candidate B grid mismatch (base_atomic != qty_lots * 10_000_000)
+        XCTAssertThrowsError(try mutateIntentAndRecomputeDigest {
+            $0.replacingOccurrences(of: "\"base_atomic\": 50000000", with: "\"base_atomic\": 50000001")
+        }) { err in
+            guard case .economicPolicyViolation = err as? TradePreviewError else {
+                return XCTFail("Expected economicPolicyViolation, got \(err)")
+            }
+        }
+
+        // 2. Cross-chain deadline margin under 1800s
+        XCTAssertThrowsError(try mutateIntentAndRecomputeDigest {
+            $0.replacingOccurrences(of: "\"btcb2_expected_deadline_unix_s\": 1765710000", with: "\"btcb2_expected_deadline_unix_s\": 1765707000")
+        }) { err in
+            guard case .economicPolicyViolation = err as? TradePreviewError else {
+                return XCTFail("Expected economicPolicyViolation, got \(err)")
+            }
+        }
+
+        // 3. Recovery reserve below 1000 sats
+        XCTAssertThrowsError(try mutateIntentAndRecomputeDigest {
+            $0.replacingOccurrences(of: "\"btcb2_recovery_reserve_sats\": 2000", with: "\"btcb2_recovery_reserve_sats\": 500")
+        }) { err in
+            guard case .economicPolicyViolation = err as? TradePreviewError else {
+                return XCTFail("Expected economicPolicyViolation, got \(err)")
+            }
+        }
+
+        // 4. maker_id == taker_id
+        XCTAssertThrowsError(try mutateIntentAndRecomputeDigest {
+            $0.replacingOccurrences(of: "\"taker_id\": \"acctref_taker_synth_0002\"", with: "\"taker_id\": \"acctref_maker_synth_0001\"")
+        }) { err in
+            guard case .economicPolicyViolation = err as? TradePreviewError else {
+                return XCTFail("Expected economicPolicyViolation, got \(err)")
+            }
+        }
+    }
+
+    func testStrictDecoderAndEnvelopeRejectDuplicatesUnknownKeysFloatsOverflowAuthoritativeAndDisclosure() throws {
+        // Nested duplicate key inside intent.qty
+        let dupQty = Self.goldenEnvelopeJSON.replacingOccurrences(of: "\"qty_lots\": 5,", with: "\"qty_lots\": 5, \"qty_lots\": 6,")
+        XCTAssertThrowsError(try TradePreviewEnvelopeV1.decodeStrict(from: Data(dupQty.utf8))) { err in
+            XCTAssertEqual(err as? TradePreviewError, .duplicateJSONKey("qty_lots"))
+        }
+
+        // Unknown key inside intent
+        let unknownIntentKey = Self.goldenEnvelopeJSON.replacingOccurrences(of: "\"market_id\": \"BTCB2-BTC\",", with: "\"market_id\": \"BTCB2-BTC\", \"extra_cmd\": \"spend\",")
+        XCTAssertThrowsError(try TradePreviewEnvelopeV1.decodeStrict(from: Data(unknownIntentKey.utf8))) { err in
+            XCTAssertEqual(err as? TradePreviewError, .unknownJSONKey("extra_cmd"))
+        }
+
+        // Floating-point & overflow > 2^53 - 1
+        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: Data("{\"v\":1.5}".utf8))) { err in
+            XCTAssertEqual(err as? TradePreviewError, .floatingPointForbidden("1.5"))
+        }
+        XCTAssertThrowsError(try TradePreviewCanonicalJSON.parseStrict(from: Data("{\"v\":9007199254740992}".utf8))) { err in
+            XCTAssertEqual(err as? TradePreviewError, .integerOverflow("9007199254740992"))
+        }
+
+        // authoritative == true rejected
+        let authTrue = Self.goldenEnvelopeJSON.replacingOccurrences(of: "\"authoritative\": false", with: "\"authoritative\": true")
+        let (authEnv, _, authDigest, _) = try TradePreviewEnvelopeV1.decodeStrict(from: Data(authTrue.utf8))
+        XCTAssertThrowsError(try authEnv.validate(
+            expectedOrigin: "https://localhost:18443",
+            expectedPairingId: "pair_int03_synth_0001",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            computedIntentSHA256: authDigest,
+            nowMs: 1_765_700_200_000
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .authoritativePreviewForbidden)
+        }
+
+        // Altered btc_leg_disclosure rejected
+        let badDisclosure = Self.goldenEnvelopeJSON.replacingOccurrences(
+            of: TradePreviewConstants.fixedBTCLegDisclosure,
+            with: "BTC verified by BTCB2 node"
+        )
+        let (discEnv, _, discDigest, _) = try TradePreviewEnvelopeV1.decodeStrict(from: Data(badDisclosure.utf8))
+        XCTAssertThrowsError(try discEnv.validate(
+            expectedOrigin: "https://localhost:18443",
+            expectedPairingId: "pair_int03_synth_0001",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            computedIntentSHA256: discDigest,
+            nowMs: 1_765_700_200_000
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .btcLegDisclosureMismatch)
+        }
+    }
+
+    func testScopedFullEnvelopeIdempotencyAndTradePreviewRequestExactKeys() throws {
+        let cache = TradePreviewIdempotencyCache(maxEntries: 2)
+        let now: Int64 = 1_765_700_200_000
+        let exp: Int64 = 1_765_700_300_000
+
+        let (_, _, _, fullDigest1) = try TradePreviewEnvelopeV1.decodeStrict(from: Data(Self.goldenEnvelopeJSON.utf8))
+        // Altered expires_at_ms keeps intent_sha256 identical but MUST change fullEnvelopeSHA256 and conflict!
+        let alteredExpiryJSON = Self.goldenEnvelopeJSON.replacingOccurrences(of: "1765700300000", with: "1765700399000")
+        let (_, _, _, fullDigest2) = try TradePreviewEnvelopeV1.decodeStrict(from: Data(alteredExpiryJSON.utf8))
+        XCTAssertNotEqual(fullDigest1, fullDigest2)
+
+        XCTAssertEqual(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_1", fullEnvelopeSHA256: fullDigest1, expiresAtMs: exp, nowMs: now
+        ), .acceptedNew)
+        XCTAssertEqual(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_1", fullEnvelopeSHA256: fullDigest1, expiresAtMs: exp, nowMs: now
+        ), .idempotentDuplicate)
+        XCTAssertThrowsError(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_1", fullEnvelopeSHA256: fullDigest2, expiresAtMs: exp + 99_000, nowMs: now
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .idempotencyConflict(requestId: "req_1"))
+        }
+
+        // Exact 3-field POST /api/v1/wallet-link/trade-preview request
+        let req = WalletLinkTradePreviewRequest(pairingId: "pair_1", requestId: "req_1")
+        let dict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(req)) as? [String: Any]
+        XCTAssertEqual(Set(dict.map { Array($0.keys) } ?? []), Set(["protocol", "pairing_id", "request_id"]))
+        XCTAssertEqual(dict?["protocol"] as? String, "sentinel-wallet-link/v1")
     }
 }
