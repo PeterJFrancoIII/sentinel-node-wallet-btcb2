@@ -1440,4 +1440,45 @@ final class OptInHostCoordinatorTests: XCTestCase {
             "Failed marker write must unlink incomplete marker cleanly"
         )
     }
+
+    // MARK: - INT-04ACW W1: Pure Signing Identity, Embedded Profile & Exact Keychain Group Set Validation (Zero Real Keychain Access)
+
+    func testH5IsolatedKeychainCapabilityValidatesExactSigningIdentityProfileAndGroupSet() throws {
+        let exactGroup = H5IsolatedKeychainCapability.nonProductionAccessGroup
+        let validMeta = H5SigningIdentityMetadata(
+            isSignatureValid: true,
+            isEmbeddedProfilePresent: true,
+            teamIdentifier: "S8QMQZA656",
+            applicationIdentifier: "S8QMQZA656.pool.sentineldefensetechnologies.h3disposable",
+            keychainAccessGroups: [exactGroup]
+        )
+
+        // 1. Exact valid dedicated non-production metadata passes and returns scoped KeychainHelper
+        let helper = try H5IsolatedKeychainCapability.validateSigningIdentity(validMeta)
+        XCTAssertEqual(helper.serviceName, H5IsolatedKeychainCapability.nonProductionServiceName)
+        XCTAssertEqual(helper.accessGroup, exactGroup)
+
+        // 2. Negative cases: invalid signature, missing embedded profile, wrong/missing team, missing/unexpected/production app ID,
+        //    empty/extra/wildcard/production keychain-access-groups MUST ALL fail closed!
+        let rejectedCases: [(String, H5SigningIdentityMetadata)] = [
+            ("invalid_signature", H5SigningIdentityMetadata(isSignatureValid: false, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup])),
+            ("missing_profile", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: false, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup])),
+            ("missing_team", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: nil, applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup])),
+            ("wrong_team", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "WRONGTEAM1", applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup])),
+            ("missing_app_id", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: nil, keychainAccessGroups: [exactGroup])),
+            ("unexpected_app_id", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: "S8QMQZA656.pool.sentineldefensetechnologies.other", keychainAccessGroups: [exactGroup])),
+            ("production_app_id", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: "S8QMQZA656.pool.sentineldefensetechnologies.co.za", keychainAccessGroups: [exactGroup])),
+            ("empty_groups", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: [])),
+            ("extra_group", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup, "S8QMQZA656.extra.group"])),
+            ("wildcard_group", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: ["S8QMQZA656.*"])),
+            ("production_group", H5SigningIdentityMetadata(isSignatureValid: true, isEmbeddedProfilePresent: true, teamIdentifier: "S8QMQZA656", applicationIdentifier: exactGroup, keychainAccessGroups: [exactGroup, "S8QMQZA656.pool.sentineldefensetechnologies.co.za"]))
+        ]
+        for (label, meta) in rejectedCases {
+            XCTAssertThrowsError(try H5IsolatedKeychainCapability.validateSigningIdentity(meta), "Expected '\(label)' to fail closed") { err in
+                guard case .insecureTransport = err as? WalletLinkError else {
+                    return XCTFail("Expected insecureTransport for '\(label)', got \(err)")
+                }
+            }
+        }
+    }
 }

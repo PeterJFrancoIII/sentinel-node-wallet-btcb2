@@ -2821,6 +2821,8 @@ final class WalletAuthCoordinatorTests: XCTestCase {
             var corruptTOTPReadback = false
             var failPasswordSave = false
             var failTOTPLoad = false
+            var failTOTPDelete = false
+            var failPasswordDelete = false
             var callLog: [String] = []
 
             func saveTOTPSecret(_ secretBase32: String, username: String) throws {
@@ -2839,6 +2841,7 @@ final class WalletAuthCoordinatorTests: XCTestCase {
             func deleteTOTPSecret(username: String) throws {
                 lock.lock(); defer { lock.unlock() }
                 callLog.append("deleteTOTP:\(username)")
+                if failTOTPDelete { throw KeychainError.unexpectedStatus(errSecIO) }
                 totp.removeValue(forKey: username.lowercased())
             }
             func saveOperatorPassword(_ password: String, username: String) throws {
@@ -2856,6 +2859,7 @@ final class WalletAuthCoordinatorTests: XCTestCase {
             func deleteOperatorPassword(username: String) throws {
                 lock.lock(); defer { lock.unlock() }
                 callLog.append("deletePass:\(username)")
+                if failPasswordDelete { throw KeychainError.unexpectedStatus(errSecIO) }
                 passwords.removeValue(forKey: username.lowercased())
             }
         }
@@ -2963,11 +2967,43 @@ final class WalletAuthCoordinatorTests: XCTestCase {
         let code2 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t2)
         try await coordinator.verifyFreshCredentials(username: "isolated_op", password: "StrongPassword123!@#", totpOrRecoveryCode: code2, time: t2)
 
+        // 6. INT-04ACW W2: Isolated deletion failure MUST throw, retain retryable record & non-secret evidence,
+        //    never report false success, never touch default static Keychain, and clear cleanly on retry!
+        store.failTOTPDelete = true
+        store.failPasswordDelete = true
+        do {
+            try await coordinator.purgeOperatorRecord(username: "isolated_op")
+            XCTFail("Expected isolated credential deletion failure to throw and not falsely succeed")
+        } catch let err as WalletAuthError {
+            guard case .storageError(let msg) = err else {
+                return XCTFail("Expected storageError on cleanup failure, got \(err)")
+            }
+            XCTAssertFalse(msg.contains(prov.secretBase32), "Cleanup error must never contain TOTP secret")
+            XCTAssertFalse(msg.contains("StrongPassword123!@#"), "Cleanup error must never contain operator password")
+        }
+        let sessionAfterFailedPurge = await coordinator.currentSession
+        XCTAssertNil(sessionAfterFailedPurge, "Active session must still be invalidated even if credential cleanup fails")
+        let evidence = await coordinator.lastIsolatedCleanupFailure
+        XCTAssertEqual(evidence?.username, "isolated_op")
+        XCTAssertEqual(evidence?.failedComponents, ["totp", "operator_password"])
+        XCTAssertFalse(evidence?.errorSummary.contains(prov.secretBase32) ?? true)
+        XCTAssertFalse(evidence?.errorSummary.contains("StrongPassword123!@#") ?? true)
+        let stateAfterFailedPurge = await coordinator.evaluateDurableAuthState()
+        XCTAssertEqual(stateAfterFailedPurge, .enrolled(usernames: ["isolated_op"]), "Record must remain retryable until isolated deletion succeeds")
+        // Verify planted decoy in default static Keychain was NOT deleted by isolated cleanup
+        XCTAssertEqual(try WalletAuthCoordinator.loadTOTPSecretFromKeychain(username: "isolated_op"), "JBSWY3DPEHPK3PXP")
+
+        // Retry after transient store error resolves -> succeeds and clears failure evidence
+        store.failTOTPDelete = false
+        store.failPasswordDelete = false
         try await coordinator.purgeOperatorRecord(username: "isolated_op")
         XCTAssertNil(store.totp["isolated_op"])
         XCTAssertNil(store.passwords["isolated_op"])
+        let evidenceAfterRetry = await coordinator.lastIsolatedCleanupFailure
+        XCTAssertNil(evidenceAfterRetry, "Successful retry must clear prior cleanup failure evidence")
         let stateAfterPurge = await coordinator.evaluateDurableAuthState()
         XCTAssertEqual(stateAfterPurge, .pristineUnenrolled)
+        XCTAssertEqual(try WalletAuthCoordinator.loadTOTPSecretFromKeychain(username: "isolated_op"), "JBSWY3DPEHPK3PXP")
 
         // Default helper vs isolated helper metadata sanity
         XCTAssertNil(KeychainHelper.shared.accessGroup)

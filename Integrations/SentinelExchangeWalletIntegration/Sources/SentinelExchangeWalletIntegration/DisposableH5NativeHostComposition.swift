@@ -647,17 +647,84 @@ public enum H5RPCCredentialLoader {
     }
 }
 
-/// Verifies the signed non-production H5 entitlement capability (`INT-04ABW` W2):
-/// dedicated Keychain service + non-production keychain access group `S8QMQZA656.pool.sentineldefensetechnologies.h3disposable`,
-/// never falling back to standalone production `app.nodepocket.btcb2.auth` or wildcard entitlements.
+/// Pure signing/entitlement metadata validated by `H5IsolatedKeychainCapability` (`INT-04ACW` W1).
+public struct H5SigningIdentityMetadata: Sendable, Equatable {
+    public let isSignatureValid: Bool
+    public let isEmbeddedProfilePresent: Bool
+    public let teamIdentifier: String?
+    public let applicationIdentifier: String?
+    public let keychainAccessGroups: [String]
+
+    public init(
+        isSignatureValid: Bool,
+        isEmbeddedProfilePresent: Bool,
+        teamIdentifier: String?,
+        applicationIdentifier: String?,
+        keychainAccessGroups: [String]
+    ) {
+        self.isSignatureValid = isSignatureValid
+        self.isEmbeddedProfilePresent = isEmbeddedProfilePresent
+        self.teamIdentifier = teamIdentifier
+        self.applicationIdentifier = applicationIdentifier
+        self.keychainAccessGroups = keychainAccessGroups
+    }
+}
+
+/// Verifies the exact signed non-production H5 identity, embedded provisioning profile, and
+/// dedicated Keychain Access Group set (`INT-04ACW` W1), rejecting missing/unexpected identity,
+/// production or wildcard groups, extra groups, or invalid signatures before any Keychain access.
 public enum H5IsolatedKeychainCapability {
+    public static let expectedTeamIdentifier = "S8QMQZA656"
+    public static let expectedBundleIdentifier = "pool.sentineldefensetechnologies.h3disposable"
+    public static let expectedApplicationIdentifier = "S8QMQZA656.pool.sentineldefensetechnologies.h3disposable"
     public static let nonProductionServiceName = "pool.sentineldefensetechnologies.h3disposable.auth"
     public static let nonProductionAccessGroup = "S8QMQZA656.pool.sentineldefensetechnologies.h3disposable"
+    public static let approvedKeychainAccessGroups: Set<String> = [nonProductionAccessGroup]
     public static let productionAppIdentifiers: Set<String> = [
         "app.nodepocket.btcb2",
         "pool.sentineldefensetechnologies.co.za",
         "S8QMQZA656.pool.sentineldefensetechnologies.co.za"
     ]
+
+    /// Pure deterministic signing-identity and entitlement validator (no Keychain access).
+    public static func validateSigningIdentity(_ metadata: H5SigningIdentityMetadata) throws -> KeychainHelper {
+        guard metadata.isSignatureValid else {
+            throw WalletLinkError.insecureTransport("Code signature validation failed; refusing H5 isolated Keychain access.")
+        }
+        guard metadata.isEmbeddedProfilePresent else {
+            throw WalletLinkError.insecureTransport("Missing Contents/embedded.provisionprofile in H5 disposable app bundle; failing closed.")
+        }
+        guard let team = metadata.teamIdentifier, team == expectedTeamIdentifier else {
+            throw WalletLinkError.insecureTransport("Missing or unexpected signing Team ID (expected '\(expectedTeamIdentifier)', got '\(metadata.teamIdentifier ?? "nil")').")
+        }
+        guard let appId = metadata.applicationIdentifier, !appId.isEmpty else {
+            throw WalletLinkError.insecureTransport("Missing required com.apple.application-identifier entitlement; failing closed.")
+        }
+        if productionAppIdentifiers.contains(where: { appId.hasSuffix($0) || appId == $0 }) {
+            throw WalletLinkError.insecureTransport("H5 disposable host refuses to run under production application-identifier '\(appId)'.")
+        }
+        guard appId == expectedApplicationIdentifier else {
+            throw WalletLinkError.insecureTransport("Unexpected application-identifier '\(appId)' (expected exact '\(expectedApplicationIdentifier)').")
+        }
+        guard !metadata.keychainAccessGroups.isEmpty else {
+            throw WalletLinkError.insecureTransport("Missing required keychain-access-groups entitlement; failing closed.")
+        }
+        for group in metadata.keychainAccessGroups {
+            if group.contains("*") {
+                throw WalletLinkError.insecureTransport("Wildcard keychain-access-group '\(group)' rejected fail-closed.")
+            }
+            if productionAppIdentifiers.contains(where: { group.hasSuffix($0) || group == $0 }) {
+                throw WalletLinkError.insecureTransport("Production keychain-access-group '\(group)' rejected fail-closed.")
+            }
+        }
+        let actualGroupSet = Set(metadata.keychainAccessGroups)
+        guard actualGroupSet == approvedKeychainAccessGroups && metadata.keychainAccessGroups.count == approvedKeychainAccessGroups.count else {
+            throw WalletLinkError.insecureTransport(
+                "keychain-access-groups must match exact approved non-production set \(approvedKeychainAccessGroups.sorted()) (got \(metadata.keychainAccessGroups))."
+            )
+        }
+        return KeychainHelper(serviceName: nonProductionServiceName, accessGroup: nonProductionAccessGroup)
+    }
 
     public static func verifyDedicatedNonProductionCapability() throws -> KeychainHelper {
         var code: SecCode?
@@ -668,21 +735,30 @@ public enum H5IsolatedKeychainCapability {
         guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sc = staticCode else {
             throw WalletLinkError.insecureTransport("Unable to inspect static code signature for H5 isolated Keychain capability.")
         }
+        let signatureValid = (SecStaticCodeCheckValidity(sc, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), nil) == errSecSuccess)
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(sc, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
               let info = infoCF as? [String: Any],
               let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
             throw WalletLinkError.insecureTransport("Dedicated non-production signed entitlements unavailable; failing closed before Keychain access.")
         }
-        if let appId = entitlements["com.apple.application-identifier"] as? String ?? entitlements["application-identifier"] as? String,
-           productionAppIdentifiers.contains(where: { appId.hasSuffix($0) || appId == $0 }) {
-            throw WalletLinkError.insecureTransport("H5 disposable host refuses to run under production application-identifier '\(appId)'.")
-        }
+        let profileURL = Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile")
+        var profileStat = stat()
+        let profilePresent = (lstat(profileURL.path, &profileStat) == 0 && (profileStat.st_mode & S_IFMT) == S_IFREG)
+
+        let teamId = info[kSecCodeInfoTeamIdentifier as String] as? String
+        let appId = (entitlements["com.apple.application-identifier"] as? String)
+            ?? (entitlements["application-identifier"] as? String)
         let groups = entitlements["keychain-access-groups"] as? [String] ?? []
-        guard groups.contains(nonProductionAccessGroup) else {
-            throw WalletLinkError.insecureTransport("Missing dedicated non-production keychain-access-group entitlement '\(nonProductionAccessGroup)'; failing closed.")
-        }
-        return KeychainHelper(serviceName: nonProductionServiceName, accessGroup: nonProductionAccessGroup)
+
+        let metadata = H5SigningIdentityMetadata(
+            isSignatureValid: signatureValid,
+            isEmbeddedProfilePresent: profilePresent,
+            teamIdentifier: teamId,
+            applicationIdentifier: appId,
+            keychainAccessGroups: groups
+        )
+        return try validateSigningIdentity(metadata)
     }
 }
 

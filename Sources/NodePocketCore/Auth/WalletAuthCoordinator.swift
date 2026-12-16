@@ -121,6 +121,20 @@ public enum WalletAuthError: LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Non-secret, retryable evidence recorded when an isolated `AuthCredentialStore`
+/// fails to delete one or more credentials during `purgeOperatorRecord` (`INT-04ACW` W2).
+public struct AuthCleanupFailureEvidence: Sendable, Equatable {
+    public let username: String
+    public let failedComponents: [String]
+    public let errorSummary: String
+
+    public init(username: String, failedComponents: [String], errorSummary: String) {
+        self.username = username
+        self.failedComponents = failedComponents
+        self.errorSummary = errorSummary
+    }
+}
+
 public struct WalletAuthCapability: Sendable, Equatable, Identifiable, Codable {
     public let id: UUID
     public let username: String
@@ -527,6 +541,7 @@ public actor WalletAuthCoordinator {
 
     public nonisolated let id: UUID = UUID()
     private let customCredentialStore: (any AuthCredentialStore)?
+    public private(set) var lastIsolatedCleanupFailure: AuthCleanupFailureEvidence? = nil
     private let deviceOwnerChallenger: DeviceOwnerChallenger
     private let spendSigningKey: SymmetricKey = SymmetricKey(size: .bits256)
     private let continuityTracker = ContinuityStateTracker()
@@ -809,9 +824,9 @@ public actor WalletAuthCoordinator {
         }
     }
 
-    private func deleteTOTPSecret(username: String) {
+    private func deleteTOTPSecret(username: String) throws {
         if let store = self.customCredentialStore {
-            try? store.deleteTOTPSecret(username: username)
+            try store.deleteTOTPSecret(username: username)
         } else {
             Self.deleteTOTPSecretFromKeychain(username: username)
         }
@@ -833,9 +848,9 @@ public actor WalletAuthCoordinator {
         }
     }
 
-    private func deleteOperatorPassword(username: String) {
+    private func deleteOperatorPassword(username: String) throws {
         if let store = self.customCredentialStore {
-            try? store.deleteOperatorPassword(username: username)
+            try store.deleteOperatorPassword(username: username)
         } else {
             Self.deleteOperatorPasswordFromKeychain(username: username)
         }
@@ -1982,21 +1997,58 @@ public actor WalletAuthCoordinator {
                 try reloadRecordsFromDisk()
             }
             guard records[userKey] != nil else { return }
-            records.removeValue(forKey: userKey)
-            self.recordGeneration += 1
-            try saveRecords()
 
-            deleteTOTPSecret(username: userKey)
-            deleteOperatorPassword(username: userKey)
+            if self.customCredentialStore != nil {
+                // Close any active session immediately, then delete isolated credentials BEFORE removing
+                // the registry record so any deletion failure fails closed and remains retryable with
+                // non-secret evidence (never reporting false cleanup success or touching default storage).
+                if activeSession?.username.lowercased() == userKey {
+                    activeSession = nil
+                }
+                var failedComponents: [String] = []
+                var failureSummaries: [String] = []
+                do {
+                    try deleteTOTPSecret(username: userKey)
+                } catch {
+                    failedComponents.append("totp")
+                    failureSummaries.append("totp: \(error.localizedDescription)")
+                }
+                do {
+                    try deleteOperatorPassword(username: userKey)
+                } catch {
+                    failedComponents.append("operator_password")
+                    failureSummaries.append("operator_password: \(error.localizedDescription)")
+                }
+                if !failedComponents.isEmpty {
+                    let summary = failureSummaries.joined(separator: "; ")
+                    self.lastIsolatedCleanupFailure = AuthCleanupFailureEvidence(
+                        username: userKey,
+                        failedComponents: failedComponents,
+                        errorSummary: summary
+                    )
+                    throw WalletAuthError.storageError(
+                        "Isolated credential cleanup failed (retryable) for [\(failedComponents.joined(separator: ", "))]: \(summary)"
+                    )
+                }
+                self.lastIsolatedCleanupFailure = nil
+                records.removeValue(forKey: userKey)
+                self.recordGeneration += 1
+                try saveRecords()
+            } else {
+                records.removeValue(forKey: userKey)
+                self.recordGeneration += 1
+                try saveRecords()
 
-            if self.customCredentialStore == nil {
+                try deleteTOTPSecret(username: userKey)
+                try deleteOperatorPassword(username: userKey)
+
                 Self.clearDurableLockoutFallback(username: userKey)
                 if records.isEmpty {
                     UserDefaults.standard.removeObject(forKey: "hasCompletedInitialEnrollment")
                 }
-            }
-            if activeSession?.username.lowercased() == userKey {
-                activeSession = nil
+                if activeSession?.username.lowercased() == userKey {
+                    activeSession = nil
+                }
             }
         }
     }
