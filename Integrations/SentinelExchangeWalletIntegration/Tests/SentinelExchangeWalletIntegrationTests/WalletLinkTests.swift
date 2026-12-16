@@ -545,17 +545,28 @@ final class WalletLinkTests: XCTestCase {
 
         // 3c. Ineligible pairing states (.pending and .verified) -> ZERO RPC side effects
         for ineligibleState in [WalletLinkState.pending, .verified] {
+            let pid = "pair_ineligible_\(ineligibleState.rawValue)"
             try store.saveRecord(WalletLinkPairingRecord(
-                pairingId: pairingId, ownerUsername: "alice", walletName: "test_wallet",
+                pairingId: pid, ownerUsername: "alice", walletName: "test_wallet",
                 exchangeOrigin: origin, accountRef: "acct_001", chainInstanceId: Self.sampleCheckpointHash,
                 address: addr, verificationCode: "AB12-CD34", state: ineligibleState,
                 expiresAtMs: expiresAtMs, createdAtMs: nowMs - 1_000
             ))
+            let inelChallenge = makeSampleChallenge(
+                origin: origin, pairingId: pid, requestId: "req_\(pid)", accountRef: "acct_001",
+                chainInstanceId: Self.sampleCheckpointHash, walletAddress: addr, nonce: "nonce_\(pid)", expiresAtMs: expiresAtMs
+            )
+            let inelMsg = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: inelChallenge)
+            let inelConsent = OwnershipProofConsent(
+                sessionId: sessionId, pairingId: pid, requestId: inelChallenge.requestId, nonce: inelChallenge.nonce,
+                address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet",
+                canonicalSigningMessage: inelMsg, approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true
+            )
             SpyRPCProtocol.recordedMethods = []
             do {
                 _ = try await allowService.generateNonSpendingOwnershipProof(
-                    challenge: challenge, consent: validConsent,
-                    expectedOrigin: origin, expectedPairingId: pairingId,
+                    challenge: inelChallenge, consent: inelConsent,
+                    expectedOrigin: origin, expectedPairingId: pid,
                     walletName: "test_wallet", ownerUsername: "alice",
                     walletPassphrase: "pass", pairingStore: store
                 )
@@ -565,13 +576,6 @@ final class WalletLinkTests: XCTestCase {
             }
             XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty)
         }
-        // Restore .browserApproved
-        try store.saveRecord(WalletLinkPairingRecord(
-            pairingId: pairingId, ownerUsername: "alice", walletName: "test_wallet",
-            exchangeOrigin: origin, accountRef: "acct_001", chainInstanceId: Self.sampleCheckpointHash,
-            address: addr, verificationCode: "AB12-CD34", state: .browserApproved,
-            expiresAtMs: expiresAtMs, createdAtMs: nowMs - 1_000
-        ))
 
         // 3d. RACE: Consent/challenge expires DURING awaited operator prompt -> fails closed with ZERO RPC/unlock/sign!
         final class MutableClock: @unchecked Sendable { var now: Int64; init(_ n: Int64) { self.now = n } }
@@ -601,11 +605,28 @@ final class WalletLinkTests: XCTestCase {
         XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Post-prompt expiry must produce ZERO RPC/unlock/sign calls")
 
         // 3e. RACE: Pairing revoked CONCURRENTLY during awaited operator prompt -> fails closed with ZERO RPC/unlock/sign!
+        let revokePid = "pair_revoke_during_prompt"
+        try store.saveRecord(WalletLinkPairingRecord(
+            pairingId: revokePid, ownerUsername: "alice", walletName: "test_wallet",
+            exchangeOrigin: origin, accountRef: "acct_001", chainInstanceId: Self.sampleCheckpointHash,
+            address: addr, verificationCode: "AB12-CD34", state: .browserApproved,
+            expiresAtMs: expiresAtMs, createdAtMs: nowMs - 1_000
+        ))
+        let revokeChallenge = makeSampleChallenge(
+            origin: origin, pairingId: revokePid, requestId: "req_revoke_prompt", accountRef: "acct_001",
+            chainInstanceId: Self.sampleCheckpointHash, walletAddress: addr, nonce: "nonce_revoke_prompt", expiresAtMs: expiresAtMs
+        )
+        let revokeMsg = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: revokeChallenge)
+        let revokeConsent = OwnershipProofConsent(
+            sessionId: sessionId, pairingId: revokePid, requestId: revokeChallenge.requestId, nonce: revokeChallenge.nonce,
+            address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet",
+            canonicalSigningMessage: revokeMsg, approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true
+        )
         let revokeDuringPromptService = WalletOwnershipProofService(
             rpcClient: rpc,
             checkpoint: checkpoint,
             authorizer: MockProofAuthorizer { _ in
-                _ = try store.revokeLocally(pairingId: pairingId, ownerUsername: "alice", walletName: "test_wallet")
+                _ = try store.revokeLocally(pairingId: revokePid, ownerUsername: "alice", walletName: "test_wallet")
                 return true
             },
             sessionProvider: validSessionProvider,
@@ -614,24 +635,16 @@ final class WalletLinkTests: XCTestCase {
         SpyRPCProtocol.recordedMethods = []
         do {
             _ = try await revokeDuringPromptService.generateNonSpendingOwnershipProof(
-                challenge: challenge, consent: validConsent,
-                expectedOrigin: origin, expectedPairingId: pairingId,
+                challenge: revokeChallenge, consent: revokeConsent,
+                expectedOrigin: origin, expectedPairingId: revokePid,
                 walletName: "test_wallet", ownerUsername: "alice",
                 walletPassphrase: "pass", pairingStore: store
             )
             XCTFail("Expected concurrent revocation during prompt to fail closed")
         } catch let err as WalletLinkError {
-            XCTAssertEqual(err, .pairingRevoked(pairingId))
+            XCTAssertEqual(err, .pairingRevoked(revokePid))
         }
         XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Concurrent revoke must produce ZERO RPC/unlock/sign calls")
-
-        // Restore .browserApproved for valid + relock-failure + replay tests
-        try store.saveRecord(WalletLinkPairingRecord(
-            pairingId: pairingId, ownerUsername: "alice", walletName: "test_wallet",
-            exchangeOrigin: origin, accountRef: "acct_001", chainInstanceId: Self.sampleCheckpointHash,
-            address: addr, verificationCode: "AB12-CD34", state: .browserApproved,
-            expiresAtMs: expiresAtMs, createdAtMs: nowMs - 1_000
-        ))
 
         // 3f. Relock failure fails closed (NEVER returns qualified artifact when walletlock fails!)
         let relockChallenge = makeSampleChallenge(

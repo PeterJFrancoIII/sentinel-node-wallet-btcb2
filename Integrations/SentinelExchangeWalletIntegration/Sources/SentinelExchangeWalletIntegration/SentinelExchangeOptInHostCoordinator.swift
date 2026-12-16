@@ -160,17 +160,15 @@ public final class SentinelExchangeOptInHostCoordinator: @unchecked Sendable {
         )
     }
 
-    /// 3. Requires explicit operator confirmation (`explicitOperatorConfirmedNonSpending == true`) +
-    /// authoritative active `LocalOperatorSessionProvider` session -> polls challenge with protected credential
-    /// -> executes `WalletOwnershipProofService` -> verifies local record not revoked -> submits proof -> updates status.
+    /// 3. Requires exact displayed challenge-bound consent (`DisplayedChallengeConsentSnapshot`, NOT a generic bool)
+    /// + authoritative active `LocalOperatorSessionProvider` session -> polls challenge with protected credential
+    /// -> verifies live challenge matches exact displayed snapshot -> executes `WalletOwnershipProofService`
+    /// -> verifies local record not revoked -> submits proof -> updates status.
     public func approveAndProve(
         for record: WalletLinkPairingRecord,
-        explicitOperatorConfirmedNonSpending: Bool,
+        displayedChallenge: DisplayedChallengeConsentSnapshot,
         walletPassphrase: String
     ) async throws -> (record: WalletLinkPairingRecord, artifact: WalletOwnershipProofArtifact) {
-        guard explicitOperatorConfirmedNonSpending else {
-            throw WalletLinkError.unauthenticated("Explicit operator confirmation required before ownership proof.")
-        }
         let nowMs = clock()
         guard let session = await sessionProvider.currentActiveSession() else {
             throw WalletLinkError.unauthenticated("Active authoritative local operator session required.")
@@ -178,6 +176,11 @@ public final class SentinelExchangeOptInHostCoordinator: @unchecked Sendable {
         guard session.username.lowercased() == ownerUsername.lowercased(),
               nowMs < Int64(session.expiresAt.timeIntervalSince1970 * 1000.0) else {
             throw WalletLinkError.unauthenticated("Active local operator session is mismatched or expired.")
+        }
+        guard displayedChallenge.pairingId == record.pairingId,
+              displayedChallenge.walletAddress == record.address,
+              displayedChallenge.expectedOrigin == trustedOrigin else {
+            throw WalletLinkError.staleAuthorityRejected("Displayed challenge consent snapshot does not match pairing record/origin.")
         }
         guard let cred = try pairingStore.deviceCredential(
             forPairingId: record.pairingId,
@@ -203,19 +206,31 @@ public final class SentinelExchangeOptInHostCoordinator: @unchecked Sendable {
             statusResp.signingMessage,
             against: challenge
         )
+        // Fail closed if the live challenge changed from the exact challenge displayed to the operator!
+        guard challenge.pairingId == displayedChallenge.pairingId,
+              challenge.requestId == displayedChallenge.requestId,
+              challenge.nonce == displayedChallenge.nonce,
+              challenge.walletAddress == displayedChallenge.walletAddress,
+              challenge.origin == displayedChallenge.expectedOrigin,
+              challenge.expiresAtMs == displayedChallenge.challengeExpiresAtMs,
+              exactMsg == displayedChallenge.canonicalSigningMessage else {
+            throw WalletLinkError.staleAuthorityRejected(
+                "Live Exchange proof challenge changed from the exact challenge displayed to the operator; failing closed."
+            )
+        }
         let consent = OwnershipProofConsent(
             sessionId: session.id,
             pairingId: syncedRecord.pairingId,
-            requestId: challenge.requestId,
-            nonce: challenge.nonce,
-            address: syncedRecord.address,
-            expectedOrigin: trustedOrigin,
+            requestId: displayedChallenge.requestId,
+            nonce: displayedChallenge.nonce,
+            address: displayedChallenge.walletAddress,
+            expectedOrigin: displayedChallenge.expectedOrigin,
             ownerUsername: ownerUsername,
             walletName: walletName,
-            canonicalSigningMessage: exactMsg,
-            approvedAtMs: clock(),
-            expiresAtMs: challenge.expiresAtMs,
-            operatorConfirmedNonSpending: explicitOperatorConfirmedNonSpending
+            canonicalSigningMessage: displayedChallenge.canonicalSigningMessage,
+            approvedAtMs: displayedChallenge.displayedAtMs,
+            expiresAtMs: displayedChallenge.challengeExpiresAtMs,
+            operatorConfirmedNonSpending: true
         )
         let artifact = try await proofService.generateNonSpendingOwnershipProof(
             challenge: challenge,

@@ -45,11 +45,14 @@ struct SentinelExchangeOptInHostApp: App {
                     }
                     Button("Open Pinned INT-03 Golden Fixture (Fixture Clock)") {
                         do {
-                            let fixtureURL = URL(fileURLWithPath: #filePath)
-                                .deletingLastPathComponent()
-                                .deletingLastPathComponent()
-                                .deletingLastPathComponent()
-                                .appendingPathComponent("Tests/integration/fixtures/int03_trade_preview_v1_golden_fixture.json")
+                            let fixtureURL: URL
+                            if let envPath = ProcessInfo.processInfo.environment["SENTINEL_INT03_FIXTURE_PATH"], !envPath.isEmpty {
+                                fixtureURL = URL(fileURLWithPath: envPath)
+                            } else if let bundled = Bundle.main.url(forResource: "int03_trade_preview_v1_golden_fixture", withExtension: "json") {
+                                fixtureURL = bundled
+                            } else {
+                                throw TradePreviewError.malformedJSON("Pinned INT-03 fixture not configured (set SENTINEL_INT03_FIXTURE_PATH or bundle resource).")
+                            }
                             validatedFixturePreview = try SentinelExchangeOptInHostCoordinator.loadPinnedINT03GoldenFixturePreview(
                                 fixtureURL: fixtureURL,
                                 overrideNowMs: 1_765_700_000_000
@@ -84,13 +87,8 @@ struct SentinelExchangeOptInHostApp: App {
                         isOperatorAuthenticated: false,
                         onStartPairing: { try await coordinator.startPairing() },
                         onRefreshStatus: { try await coordinator.refreshStatus(for: $0) },
-                        onApproveAndProve: { rec in
-                            let (updated, _) = try await coordinator.approveAndProve(
-                                for: rec,
-                                explicitOperatorConfirmedNonSpending: false, // live UI must collect explicit checkbox/prompt
-                                walletPassphrase: ""
-                            )
-                            return updated
+                        onApproveAndProve: { _ in
+                            throw WalletLinkError.unauthenticated("Default offline fixture host disables live proof signing; use H5DisposableNativeTestHostComposition only after H3 PASS and Architect H5 release.")
                         },
                         onRevokePairing: { rec in
                             let (revoked, _) = try await coordinator.revokePairing(for: rec)

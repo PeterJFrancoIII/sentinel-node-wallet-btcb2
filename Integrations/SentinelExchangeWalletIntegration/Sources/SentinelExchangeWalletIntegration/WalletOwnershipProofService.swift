@@ -315,6 +315,27 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             throw WalletLinkError.proofUnsupported("Only native SegWit v0 P2WPKH addresses are supported for BIP-322 simple ownership proof.")
         }
 
+        // 8b. FRESH AUTHORITATIVE SESSION + EXPIRY + ELIGIBLE IMMUTABLE PAIRING CHECK
+        // IMMEDIATELY BEFORE walletPassphrase (after awaited node/ownership RPCs!) (`INT-04XW` W2)
+        try Task.checkCancellation()
+        let preUnlockNowMs = clock()
+        try await validateAuthoritativeSession(consent: consent, ownerUsername: ownerUsername, nowMs: preUnlockNowMs)
+        let preUnlockRecord = try loadEligiblePairingRecord(
+            pairingStore: pairingStore,
+            pairingId: expectedPairingId,
+            ownerUsername: ownerUsername,
+            walletName: walletName,
+            nowMs: preUnlockNowMs
+        )
+        guard preUnlockRecord.exchangeOrigin == expectedOrigin,
+              preUnlockRecord.address == challenge.walletAddress,
+              preUnlockRecord.chainInstanceId == checkpoint.chainInstanceId else {
+            throw WalletLinkError.staleAuthorityRejected("Immutable pairing context drifted before wallet unlock.")
+        }
+        guard preUnlockNowMs < consent.expiresAtMs && preUnlockNowMs < challenge.expiresAtMs else {
+            throw WalletLinkError.challengeExpired
+        }
+
         // 9. Unlock wallet -> RE-CHECK actual session, revocation, expiry & cancellation AFTER awaited unlock
         // immediately before `signmessage` dispatch -> RELOCK ON ALL UNLOCK OUTCOMES (including uncertain unlock error!)
         var proofBase64: String = ""

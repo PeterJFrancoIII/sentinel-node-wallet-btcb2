@@ -288,18 +288,33 @@ final class OptInHostCoordinatorTests: XCTestCase {
         XCTAssertEqual(refreshed.accountRef, "acctref_maker_synth_0001")
         XCTAssertEqual(MockExchangeProtocol.lastAuthHeader, "Bearer devcred_secret_mock_001")
 
-        // 3. Explicit operator confirmation false -> rejected fail-closed with ZERO RPC calls
+        // 3. Displayed challenge changed between UI review and proof execution -> rejected fail-closed with ZERO RPC calls!
+        let mismatchedDisplayed = try DisplayedChallengeConsentSnapshot.fromDisplayedChallenge(
+            WalletLinkChallenge(
+                protocolId: WalletLinkConstants.protocolId, operation: WalletLinkConstants.operationAddressProve,
+                pairingId: "pair_int03_synth_0001", requestId: "req_different_displayed", origin: origin,
+                accountRef: "acctref_maker_synth_0001", chainId: WalletLinkConstants.supportedChainId,
+                network: WalletLinkConstants.supportedNetwork, chainInstanceId: btcb2Hash,
+                walletAddress: addr, nonce: "nonce_different", expiresAtMs: expiresAtMs
+            ),
+            displayedAtMs: nowMs
+        )
         MockRPCProtocol.methods = []
         do {
-            _ = try await coordinator.approveAndProve(for: refreshed, explicitOperatorConfirmedNonSpending: false, walletPassphrase: "pass")
-            XCTFail("Expected explicit confirmation requirement")
+            _ = try await coordinator.approveAndProve(for: refreshed, displayedChallenge: mismatchedDisplayed, walletPassphrase: "pass")
+            XCTFail("Expected displayed-challenge mismatch to fail closed")
         } catch let err as WalletLinkError {
-            guard case .unauthenticated = err else { return XCTFail("Expected unauthenticated, got \(err)") }
+            guard case .staleAuthorityRejected = err else { return XCTFail("Expected staleAuthorityRejected, got \(err)") }
         }
-        XCTAssertTrue(MockRPCProtocol.methods.isEmpty)
+        XCTAssertTrue(MockRPCProtocol.methods.isEmpty, "Displayed challenge mismatch must produce ZERO RPC/unlock/sign calls")
 
-        // 4. Full approveAndProve -> generates proof, submits to /proof, updates record to .proofPending (UNVERIFIED_NO_TRADING)
-        let (provedRec, artifact) = try await coordinator.approveAndProve(for: refreshed, explicitOperatorConfirmedNonSpending: true, walletPassphrase: "pass")
+        // 4. Exact displayed challenge snapshot -> generates proof, submits to /proof, updates record to .proofPending (UNVERIFIED_NO_TRADING)
+        let exactDisplayed = try DisplayedChallengeConsentSnapshot.fromDisplayedChallenge(
+            challenge,
+            serverSigningMessage: MockExchangeProtocol.signingMessage,
+            displayedAtMs: nowMs
+        )
+        let (provedRec, artifact) = try await coordinator.approveAndProve(for: refreshed, displayedChallenge: exactDisplayed, walletPassphrase: "pass")
         XCTAssertEqual(provedRec.state, .proofPending)
         XCTAssertEqual(provedRec.verificationStatus, .unverifiedNoTrading)
         XCTAssertEqual(artifact.verificationStatus, .unverifiedNoTrading)
@@ -411,5 +426,151 @@ final class OptInHostCoordinatorTests: XCTestCase {
             XCTAssertTrue(MockRPCProtocol.methods.contains("walletlock"))
             XCTAssertFalse(MockRPCProtocol.methods.contains("signmessage"))
         }
+
+        // 10. INT-04XW W2: saveRecord refuses overwriting terminal .revoked record (idempotent duplicate still accepted)
+        XCTAssertNoThrow(try store.saveRecord(revokedRec)) // exact idempotent duplicate ok
+        var resurrectedAttempt = revokedRec
+        resurrectedAttempt.state = .browserApproved
+        XCTAssertThrowsError(try store.saveRecord(resurrectedAttempt, deviceCredential: "injected_cred")) { err in
+            guard case .staleAuthorityRejected = err as? WalletLinkError else {
+                return XCTFail("Expected staleAuthorityRejected on saveRecord overwrite of revoked record, got \(err)")
+            }
+        }
+        XCTAssertEqual(try store.record(pairingId: revokedRec.pairingId, ownerUsername: "alice", walletName: "regtest_wallet").state, .revoked)
+
+        // 11. INT-04XW W2: Revocation during pre-unlock node/ownership RPC (getaddressinfo) -> fails BEFORE walletPassphrase!
+        MockRPCProtocol.onAfterUnlock = nil
+        let rec4 = WalletLinkPairingRecord(
+            pairingId: "pair_pre_unlock_rpc_revoke", ownerUsername: "alice", walletName: "regtest_wallet",
+            exchangeOrigin: origin, accountRef: "acctref_maker_synth_0001", chainInstanceId: btcb2Hash,
+            address: addr, verificationCode: "CC11-DD22", state: .browserApproved,
+            expiresAtMs: expiresAtMs, createdAtMs: nowMs
+        )
+        try store.saveRecord(rec4)
+        let ch4 = WalletLinkChallenge(
+            protocolId: WalletLinkConstants.protocolId, operation: WalletLinkConstants.operationAddressProve,
+            pairingId: "pair_pre_unlock_rpc_revoke", requestId: "req_pre_unlock_rpc_revoke", origin: origin,
+            accountRef: "acctref_maker_synth_0001", chainId: WalletLinkConstants.supportedChainId,
+            network: WalletLinkConstants.supportedNetwork, chainInstanceId: btcb2Hash,
+            walletAddress: addr, nonce: "nonce_pre_unlock_rpc_revoke", expiresAtMs: expiresAtMs
+        )
+        let msg4 = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: ch4)
+        let consent4 = OwnershipProofConsent(
+            sessionId: activeSession.id, pairingId: "pair_pre_unlock_rpc_revoke", requestId: ch4.requestId,
+            nonce: ch4.nonce, address: addr, expectedOrigin: origin, ownerUsername: "alice",
+            walletName: "regtest_wallet", canonicalSigningMessage: msg4, approvedAtMs: nowMs,
+            expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true
+        )
+        // Use a dedicated spy that revokes during getaddressinfo
+        final class PreUnlockRevokeRPCProtocol: URLProtocol {
+            nonisolated(unsafe) static var methods: [String] = []
+            nonisolated(unsafe) static var checkpointHash: String = ""
+            nonisolated(unsafe) static var onGetAddressInfo: (@Sendable () -> Void)?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let bodyData: Data
+                if let b = request.httpBody { bodyData = b }
+                else if let stream = request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var acc = Data()
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        acc.append(buf, count: n)
+                    }
+                    bodyData = acc
+                } else { bodyData = Data() }
+                let json = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+                let method = json["method"] as? String ?? "unknown"
+                let params = json["params"] as? [Any] ?? []
+                Self.methods.append(method)
+                if method == "getaddressinfo" { Self.onGetAddressInfo?() }
+                let res: Any
+                switch method {
+                case "getblockchaininfo":
+                    res = ["chain": "regtest", "blocks": 105, "headers": 105, "bestblockhash": Self.checkpointHash, "verificationprogress": 1.0, "initialblockdownload": false, "pruned": false]
+                case "getblockhash":
+                    res = ((params.first as? Int ?? 0) == 0) ? WalletLinkConstants.canonicalRegtestGenesisHash : Self.checkpointHash
+                case "getaddressinfo":
+                    res = ["address": params.first as? String ?? "", "ismine": true, "iswitness": true, "witness_version": 0]
+                default:
+                    res = NSNull()
+                }
+                let payload = try! JSONSerialization.data(withJSONObject: ["result": res, "error": NSNull(), "id": json["id"] ?? 1])
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+        PreUnlockRevokeRPCProtocol.checkpointHash = btcb2Hash
+        PreUnlockRevokeRPCProtocol.methods = []
+        PreUnlockRevokeRPCProtocol.onGetAddressInfo = {
+            _ = try? store.revokeLocally(pairingId: "pair_pre_unlock_rpc_revoke", ownerUsername: "alice", walletName: "regtest_wallet", nowMs: nowMs)
+        }
+        let preUnlockCfg = URLSessionConfiguration.ephemeral
+        preUnlockCfg.protocolClasses = [PreUnlockRevokeRPCProtocol.self]
+        let preUnlockRPC = BitcoinRPCClient(host: "127.0.0.1", port: 28999, user: "u", password: "p", urlSession: URLSession(configuration: preUnlockCfg), isBroadcastRestricted: true)
+        let preUnlockService = WalletOwnershipProofService(
+            rpcClient: preUnlockRPC, checkpoint: cp,
+            authorizer: MockAuthorizer { _ in true },
+            sessionProvider: sessionProvider,
+            clock: { nowMs }
+        )
+        do {
+            _ = try await preUnlockService.generateNonSpendingOwnershipProof(
+                challenge: ch4, consent: consent4, expectedOrigin: origin, expectedPairingId: "pair_pre_unlock_rpc_revoke",
+                walletName: "regtest_wallet", ownerUsername: "alice", walletPassphrase: "pass", pairingStore: store
+            )
+            XCTFail("Expected revocation during pre-unlock RPC to block walletPassphrase")
+        } catch let err as WalletLinkError {
+            XCTAssertEqual(err, .pairingRevoked("pair_pre_unlock_rpc_revoke"))
+            XCTAssertFalse(PreUnlockRevokeRPCProtocol.methods.contains("walletpassphrase"), "Must NOT call walletPassphrase if revoked during pre-unlock RPC")
+            XCTAssertFalse(PreUnlockRevokeRPCProtocol.methods.contains("signmessage"))
+        }
+    }
+
+    // MARK: - W1: Disposable H5 Native Test Host Composition Build & Fail-Closed Context Check
+
+    func testH5DisposableNativeTestHostCompositionFailsClosedOnMissingAuthoritativeContextAndPreservesGuards() async throws {
+        let btcb2Hash = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
+        let btcHash = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+        let origin = "https://localhost:18443"
+        let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+
+        // 1. Missing pinned test CA DER rejected fail-closed
+        XCTAssertThrowsError(try H5SanitizedManifestContext(
+            attemptId: "h5-mock-001", trustedHTTPSOrigin: origin, pinnedTestCADER: Data(),
+            btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
+            disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr, localKnotsRPCPort: 28443
+        ))
+
+        // 2. Valid manifest composes real WalletAuthCoordinator + CoreWalletAuthSessionProvider + restricted RPC
+        // (zero network/node launch; unauthenticated session fails closed!)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("h5-comp-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let manifest = try H5SanitizedManifestContext(
+            attemptId: "h5-mock-001", trustedHTTPSOrigin: origin, pinnedTestCADER: Data([0x30, 0x82, 0x01, 0x00]),
+            btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
+            disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr, localKnotsRPCPort: 28443
+        )
+        let offlineCfg = URLSessionConfiguration.ephemeral
+        offlineCfg.protocolClasses = [SentinelExchangeOptInHostCoordinator.OfflineFailClosedURLProtocol.self]
+        let comp = try H5DisposableNativeTestHostComposition(
+            manifest: manifest,
+            disposableDataDirectory: tmpDir,
+            disposableRPCUser: "u",
+            disposableRPCPassword: "p",
+            customExchangeURLSession: URLSession(configuration: offlineCfg),
+            customRPCURLSession: URLSession(configuration: offlineCfg)
+        )
+        XCTAssertTrue(comp.rpcClient.isBroadcastRestricted)
+        let activeSession = await comp.sessionProvider.currentActiveSession()
+        XCTAssertNil(activeSession, "Unauthenticated real WalletAuthCoordinator must return nil session fail-closed")
     }
 }

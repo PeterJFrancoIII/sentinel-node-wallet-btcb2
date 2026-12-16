@@ -153,14 +153,29 @@ public final class WalletLinkPairingStore: @unchecked Sendable {
         }
     }
 
+    /// Inserts a new pairing record OR accepts an exact idempotent duplicate ONLY (`INT-04XW` W2).
+    /// Refuses to overwrite any existing terminal (`.revoked`/`.expired`/`.denied`) or differing record/credential.
     public func saveRecord(_ record: WalletLinkPairingRecord, deviceCredential: String? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
-        if let idx = state.records.firstIndex(where: { $0.pairingId == record.pairingId }) {
-            state.records[idx] = record
-        } else {
-            state.records.append(record)
+        if let existing = state.records.first(where: { $0.pairingId == record.pairingId }) {
+            // Never overwrite a terminal record or mutate an existing immutable pairing record via saveRecord
+            guard existing == record else {
+                throw WalletLinkError.staleAuthorityRejected(
+                    "Refusing to overwrite existing pairing record '\(record.pairingId)' (current state: '\(existing.state.rawValue)')."
+                )
+            }
+            if let cred = deviceCredential, !cred.isEmpty {
+                let existingCred = try credentialVault.loadCredential(forPairingId: record.pairingId)
+                if let existingCred, existingCred != cred {
+                    throw WalletLinkError.staleAuthorityRejected(
+                        "Refusing to overwrite existing protected device_credential for pairing '\(record.pairingId)'."
+                    )
+                }
+            }
+            return
         }
+        state.records.append(record)
         try persistLocked()
         if let cred = deviceCredential, !cred.isEmpty {
             try credentialVault.saveCredential(cred, forPairingId: record.pairingId)
