@@ -137,6 +137,13 @@ struct NodePocketApp: App {
                     // Resolve durable operator authentication before any autonomous node bootstrap or config write
                     appState.performInitialBootstrapIfEligible()
                 }
+                .onOpenURL { url in
+                    // Optional activation-only launch URL (sentinelwallet://wallet-link).
+                    // Rejects any URL containing credentials, query parameters, fragments, or signing payloads.
+                    if (try? WalletLinkActivationURL.validateActivationOnly(url)) != nil {
+                        appDelegate.showMainWindow()
+                    }
+                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)

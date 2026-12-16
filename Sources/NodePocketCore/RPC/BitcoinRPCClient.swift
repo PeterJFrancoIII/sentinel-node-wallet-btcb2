@@ -64,13 +64,31 @@ public struct AddressInfo: Codable, Sendable {
     public let ischange: Bool?
     public let solvable: Bool?
     public let desc: String?
+    public let iswitness: Bool?
+    public let witness_version: Int?
+    public let scriptPubKey: String?
+    public let pubkey: String?
 
-    public init(address: String? = nil, ismine: Bool = false, ischange: Bool? = nil, solvable: Bool? = nil, desc: String? = nil) {
+    public init(
+        address: String? = nil,
+        ismine: Bool = false,
+        ischange: Bool? = nil,
+        solvable: Bool? = nil,
+        desc: String? = nil,
+        iswitness: Bool? = nil,
+        witness_version: Int? = nil,
+        scriptPubKey: String? = nil,
+        pubkey: String? = nil
+    ) {
         self.address = address
         self.ismine = ismine
         self.ischange = ischange
         self.solvable = solvable
         self.desc = desc
+        self.iswitness = iswitness
+        self.witness_version = witness_version
+        self.scriptPubKey = scriptPubKey
+        self.pubkey = pubkey
     }
 }
 
@@ -488,6 +506,21 @@ public final class BitcoinRPCClient: @unchecked Sendable {
 
     public func getAddressInfo(address: String, walletName: String? = nil) async throws -> AddressInfo {
         try await call(method: "getaddressinfo", params: [address], walletName: walletName)
+    }
+
+    /// Non-spending BIP-322 / message ownership proof signing wrapper.
+    /// Strictly fail-closed against arbitrary-digest or arbitrary-message signing oracles:
+    /// only domain-separated `sentinel-wallet-link/v1:address.prove\n` challenges are permitted.
+    public func signOwnershipProofMessage(address: String, message: String, walletName: String? = nil) async throws -> String {
+        guard message.hasPrefix(WalletLinkConstants.domainPrefix) else {
+            throw RPCClientError.serializationError("signOwnershipProofMessage rejects messages without the exact sentinel-wallet-link/v1:address.prove domain prefix.")
+        }
+        return try await call(method: "signmessage", params: [address, message], walletName: walletName)
+    }
+
+    /// Verifies a BIP-322 / message signature against an address via the local pinned Knots node.
+    public func verifyMessage(address: String, signature: String, message: String) async throws -> Bool {
+        try await call(method: "verifymessage", params: [address, signature, message])
     }
 
     public func createWallet(name: String, passphrase: String, descriptors: Bool = true, loadOnStartup: Bool = true) async throws -> CreateWalletResponse {

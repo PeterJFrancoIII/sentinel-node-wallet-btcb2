@@ -1,0 +1,258 @@
+import SwiftUI
+import NodePocketCore
+
+/// Minimal isolated Exchange Wallet-Link (`sentinel-wallet-link/v1`) review & approval sheet.
+/// Displays pairing code, trusted origin, account ref, chain/network/instance anchor, selected address,
+/// explicit local operator approval (never automatic), status badges, and unilateral revocation.
+/// Keeps standalone wallet fully functional when Exchange is unavailable or unconfigured.
+public struct WalletLinkSheetView: View {
+    public let ownerUsername: String
+    public let walletName: String
+    public let selectedAddress: String
+    public let trustedOrigin: String
+    public let chainInstanceId: String
+    public let isOperatorAuthenticated: Bool
+
+    @State public var activeRecord: WalletLinkPairingRecord?
+    @State public var statusMessage: String?
+    @State public var errorMessage: String?
+    @State public var isBusy: Bool = false
+
+    public var onStartPairing: (() async throws -> WalletLinkPairingRecord)?
+    public var onRefreshStatus: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
+    public var onApproveAndProve: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
+    public var onRevokePairing: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
+
+    @Environment(\.dismiss) private var dismiss
+
+    public init(
+        ownerUsername: String,
+        walletName: String,
+        selectedAddress: String,
+        trustedOrigin: String,
+        chainInstanceId: String = WalletLinkConstants.canonicalRegtestChainInstanceId,
+        isOperatorAuthenticated: Bool,
+        initialRecord: WalletLinkPairingRecord? = nil,
+        onStartPairing: (() async throws -> WalletLinkPairingRecord)? = nil,
+        onRefreshStatus: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil,
+        onApproveAndProve: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil,
+        onRevokePairing: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil
+    ) {
+        self.ownerUsername = ownerUsername
+        self.walletName = walletName
+        self.selectedAddress = selectedAddress
+        self.trustedOrigin = trustedOrigin
+        self.chainInstanceId = chainInstanceId
+        self.isOperatorAuthenticated = isOperatorAuthenticated
+        _activeRecord = State(initialValue: initialRecord)
+        self.onStartPairing = onStartPairing
+        self.onRefreshStatus = onRefreshStatus
+        self.onApproveAndProve = onApproveAndProve
+        self.onRevokePairing = onRevokePairing
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Exchange Wallet Link (Regtest Prototype)")
+                        .font(.title3)
+                        .bold()
+                    Text("Protocol: \(WalletLinkConstants.protocolId) • Scope: ownership_proof (non-spending)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Divider()
+
+            GroupBox(label: Label("Verified Pairing Context", systemImage: "lock.shield")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    infoRow("Trusted Origin", trustedOrigin)
+                    infoRow("Operator / Wallet", "\(ownerUsername) / \(walletName)")
+                    infoRow("Chain / Network", "\(WalletLinkConstants.supportedChainId) / \(WalletLinkConstants.supportedNetwork)")
+                    infoRow("Test Ledger Anchor", chainInstanceId)
+                    infoRow("Wallet Address", selectedAddress)
+                    if let acct = activeRecord?.accountRef, !acct.isEmpty {
+                        infoRow("Exchange Account", acct)
+                    }
+                }
+                .font(.caption)
+                .padding(6)
+            }
+
+            if let rec = activeRecord {
+                GroupBox(label: Label("Pairing Status", systemImage: "link")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Verification Code:")
+                                .foregroundColor(.secondary)
+                            Text(rec.verificationCode)
+                                .font(.system(.title3, design: .monospaced))
+                                .bold()
+                            Spacer()
+                            statusBadge(for: rec.state)
+                        }
+
+                        HStack {
+                            Text("Proof Profile Gate:")
+                                .foregroundColor(.secondary)
+                            Text(rec.verificationStatus.rawValue)
+                                .font(.caption)
+                                .bold()
+                                .foregroundColor(rec.verificationStatus == .verified ? .green : .orange)
+                        }
+
+                        if rec.verificationStatus == .unverifiedNoTrading {
+                            Text("Ownership proof profile is pending ratification. Pairing stays UNVERIFIED/NO_TRADING and grants zero spending authority.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(6)
+                }
+            }
+
+            if !isOperatorAuthenticated {
+                Text("Unlock local Wallet Manager authentication before approving or proving wallet ownership.")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.caption)
+                    .foregroundColor(.blue)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                if activeRecord == nil || activeRecord?.state == .expired || activeRecord?.state == .denied || activeRecord?.state == .revoked {
+                    Button("Start Pairing") {
+                        Task { await performStart() }
+                    }
+                    .disabled(isBusy || !isOperatorAuthenticated || onStartPairing == nil)
+                    .buttonStyle(.borderedProminent)
+                } else if let rec = activeRecord {
+                    Button("Check Status") {
+                        Task { await performRefresh(rec) }
+                    }
+                    .disabled(isBusy || onRefreshStatus == nil)
+                    .buttonStyle(.bordered)
+
+                    if rec.state == .browserApproved || rec.state == .proofPending {
+                        Button("Approve & Sign Ownership Proof") {
+                            Task { await performApproveAndProve(rec) }
+                        }
+                        .disabled(isBusy || !isOperatorAuthenticated || onApproveAndProve == nil)
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Spacer()
+
+                    Button("Revoke Pairing", role: .destructive) {
+                        Task { await performRevoke(rec) }
+                    }
+                    .disabled(isBusy || onRevokePairing == nil)
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 520, idealWidth: 560)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text("\(label):")
+                .foregroundColor(.secondary)
+                .frame(width: 120, alignment: .leading)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+        }
+    }
+
+    private func statusBadge(for state: WalletLinkState) -> some View {
+        let color: Color
+        switch state {
+        case .verified: color = .green
+        case .pending, .browserApproved, .proofPending: color = .blue
+        case .expired, .denied, .revoked: color = .orange
+        }
+        return Text(state.rawValue.uppercased())
+            .font(.caption2)
+            .bold()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.15)))
+            .foregroundColor(color)
+    }
+
+    @MainActor
+    private func performStart() async {
+        guard let onStartPairing else { return }
+        isBusy = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isBusy = false }
+        do {
+            let rec = try await onStartPairing()
+            activeRecord = rec
+            statusMessage = "Enter verification code \(rec.verificationCode) in your authenticated Exchange browser session."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performRefresh(_ rec: WalletLinkPairingRecord) async {
+        guard let onRefreshStatus else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        do {
+            activeRecord = try await onRefreshStatus(rec)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performApproveAndProve(_ rec: WalletLinkPairingRecord) async {
+        guard let onApproveAndProve else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        do {
+            activeRecord = try await onApproveAndProve(rec)
+            statusMessage = "Non-spending ownership proof submitted cleanly."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func performRevoke(_ rec: WalletLinkPairingRecord) async {
+        guard let onRevokePairing else { return }
+        isBusy = true
+        errorMessage = nil
+        defer { isBusy = false }
+        do {
+            activeRecord = try await onRevokePairing(rec)
+            statusMessage = "Pairing revoked unilaterally. Standalone wallet assets and recovery remain untouched."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
