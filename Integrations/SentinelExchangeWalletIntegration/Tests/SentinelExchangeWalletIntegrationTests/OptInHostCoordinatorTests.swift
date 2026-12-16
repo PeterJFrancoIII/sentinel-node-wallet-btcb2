@@ -612,6 +612,9 @@ final class OptInHostCoordinatorTests: XCTestCase {
         // 5. H5ExchangeSanitizedManifestLoader verifies exact Exchange int03r-dual-ledger-regtest-manifest-v1 schema + hashes
         func makeManifestJSON(
             authoritative: Bool = false,
+            liveFixtureRole: String = "maker_only_synthetic",
+            btcHeight: Int = 101,
+            btcPeer: String = "127.0.0.1:28646",
             knotsSubversion: String = "/Satoshi:29.4.3/Knots:20260508/",
             coreSubversion: String = "/Satoshi:30.5.0/"
         ) -> Data {
@@ -620,6 +623,7 @@ final class OptInHostCoordinatorTests: XCTestCase {
               "manifest_id": "int03r-dual-ledger-regtest-manifest-v1",
               "attempt_id": "h5-mock-001",
               "scope": "REGTEST_FIXTURE_ONLY",
+              "live_fixture_role": "\(liveFixtureRole)",
               "authoritative": \(authoritative ? "true" : "false"),
               "proof_profile_ratified": false,
               "trading_enabled": false,
@@ -638,12 +642,12 @@ final class OptInHostCoordinatorTests: XCTestCase {
                 "BTC": {
                   "chain_id": "BTC",
                   "network": "regtest",
-                  "checkpoint_height": 101,
+                  "checkpoint_height": \(btcHeight),
                   "chain_instance_id": "\(btcHash)",
                   "observer_subversion": "\(coreSubversion)",
                   "distinct_bitcoin_core_binary": true,
                   "observer_verified_via_rpc": true,
-                  "p2p_peer": "127.0.0.1:28646"
+                  "p2p_peer": "\(btcPeer)"
                 }
               }
             }
@@ -733,6 +737,29 @@ final class OptInHostCoordinatorTests: XCTestCase {
             disposableWalletAddress: addr,
             localKnotsRPCPort: 28743
         ))
+
+        // 5f. Wrong live_fixture_role, wrong BTC height (!= 101), or wrong p2p_peer -> denied fail-closed (`INT-04AAW` W2)
+        for (tag, badData) in [
+            ("role", makeManifestJSON(liveFixtureRole: "taker_live")),
+            ("height", makeManifestJSON(btcHeight: 102)),
+            ("peer", makeManifestJSON(btcPeer: "127.0.0.1:28699"))
+        ] {
+            let badURL = tmpDir.appendingPathComponent("manifest_bad_\(tag).json")
+            try badData.write(to: badURL)
+            let badSHA = SHA256.hash(data: badData).map { String(format: "%02x", $0) }.joined()
+            XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+                architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+                expectedAttemptId: "h5-mock-001",
+                manifestURL: badURL,
+                expectedManifestSHA256Hex: badSHA,
+                caDERURL: ca.url,
+                expectedCADERSHA256Hex: ca.sha256Hex,
+                disposableOperatorUsername: "disposable_op",
+                disposableWalletName: "disposable_wallet",
+                disposableWalletAddress: addr,
+                localKnotsRPCPort: 28743
+            ), "Expected manifest with bad \(tag) to fail closed")
+        }
 
         // 6. Valid verified manifest + real DER X.509 CA -> constructs real public H5DisposableNativeTestHostComposition
         // (zero custom URLSession, zero network, zero node start, zero proof signing)
@@ -1023,7 +1050,8 @@ final class OptInHostCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(UICtrlMockRPCProtocol.methods.isEmpty)
 
-        // 7. Fresh session -> refresh -> explicit user confirmation -> confirmDisplayedChallengeNonSpending -> approveAndProve reaches proof path!
+        // 7. Fresh session -> refresh -> explicit user confirmation -> confirmDisplayedChallengeNonSpending ->
+        //    overlapping concurrent approveAndProve calls: ONLY ONE succeeds, second fails closed BEFORE first await!
         sessionBox.session = WalletAuthCapability(username: "alice", expiresAt: Date(timeIntervalSince1970: Double(nowMs + 300_000) / 1000.0))
         _ = try await controller.refreshStatus()
         XCTAssertEqual(controller.displayedChallenge?.requestId, "req_ui_002")
@@ -1031,13 +1059,26 @@ final class OptInHostCoordinatorTests: XCTestCase {
         let snap = try await controller.confirmDisplayedChallengeNonSpending()
         XCTAssertEqual(snap.requestId, "req_ui_002")
 
-        let (provedRec, artifact) = try await controller.approveAndProve(walletPassphrase: "pass")
+        UICtrlMockExchangeProtocol.pathsCalled = []
+        let firstTask = Task { @MainActor in
+            try await controller.approveAndProve(walletPassphrase: "pass")
+        }
+        let secondTask = Task { @MainActor in
+            try await controller.approveAndProve(walletPassphrase: "pass")
+        }
+        let (provedRec, artifact) = try await firstTask.value
+        do {
+            _ = try await secondTask.value
+            XCTFail("Expected overlapping second approveAndProve call to fail closed without reusing snapshot")
+        } catch let err as WalletLinkError {
+            guard case .staleAuthorityRejected = err else { return XCTFail("Expected staleAuthorityRejected, got \(err)") }
+        }
         XCTAssertEqual(provedRec.state, .proofPending)
         XCTAssertEqual(provedRec.verificationStatus, .unverifiedNoTrading)
         XCTAssertEqual(artifact.requestId, "req_ui_002")
-        XCTAssertTrue(UICtrlMockExchangeProtocol.pathsCalled.contains("/api/v1/wallet-link/proof"))
-        XCTAssertFalse(controller.userConfirmedNonSpending, "Confirmation toggle must reset after proof")
-        XCTAssertNil(controller.displayedSnapshot, "Snapshot must be consumed after proof")
+        XCTAssertEqual(UICtrlMockExchangeProtocol.pathsCalled.filter { $0 == "/api/v1/wallet-link/proof" }.count, 1)
+        XCTAssertFalse(controller.userConfirmedNonSpending, "Confirmation toggle must reset before/after proof")
+        XCTAssertNil(controller.displayedSnapshot, "Snapshot must be consumed before/after proof")
     }
 
     // MARK: - INT-04ZW W2: Launch Admission Descriptor, Executable SHA-256, Path Isolation & Atomic Single-Attempt Consumption
@@ -1062,6 +1103,7 @@ final class OptInHostCoordinatorTests: XCTestCase {
           "manifest_id": "int03r-dual-ledger-regtest-manifest-v1",
           "attempt_id": "h5-single-001",
           "scope": "REGTEST_FIXTURE_ONLY",
+          "live_fixture_role": "maker_only_synthetic",
           "authoritative": false,
           "proof_profile_ratified": false,
           "trading_enabled": false,
@@ -1095,12 +1137,13 @@ final class OptInHostCoordinatorTests: XCTestCase {
         try manifestData.write(to: manifestURL)
         let manifestSHA = SHA256.hash(data: manifestData).map { String(format: "%02x", $0) }.joined()
 
-        let ledgerDir = tmpDir.appendingPathComponent("attempt_ledger")
+        let ledgerDir = tmpDir.appendingPathComponent("canonical_attempt_registry")
         let freshRoot = tmpDir.appendingPathComponent("fresh_root_1")
 
         func writeDescriptor(
             name: String,
             scmAttested: Bool = true,
+            registryPath: String = ledgerDir.path,
             execHash: String = execSHA,
             disposableRoot: String = freshRoot.path,
             p2pPort: Int = 28744,
@@ -1114,6 +1157,7 @@ final class OptInHostCoordinatorTests: XCTestCase {
               "h3_pass_msg_id": "MSG:h3-pass-canonical-001",
               "architect_release_msg_id": "MSG:arch-h5-release-canonical-001",
               "attempt_id": "h5-single-001",
+              "canonical_attempt_registry_path": "\(registryPath)",
               "expected_exchange_commit": "3ff1c9811547c457c53fbe6ce68af497b571e79c",
               "expected_wallet_commit": "2096acb7868d1c110052e7a8adc08b87499994e4",
               "expected_executable_sha256": "\(execHash)",
@@ -1140,44 +1184,51 @@ final class OptInHostCoordinatorTests: XCTestCase {
 
         // 1. Non-0600 descriptor rejected fail-closed
         let worldReadable = try writeDescriptor(name: "desc_0644.json", mode: 0o644)
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: worldReadable, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: worldReadable, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 2. Unknown/secret key in descriptor rejected fail-closed
         let withSecret = try writeDescriptor(name: "desc_secret.json", extraField: ", \"rpc_password\": \"nope\"")
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: withSecret, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: withSecret, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 3. scm_readback_attested_by_operator=false rejected fail-closed
         let unattested = try writeDescriptor(name: "desc_unattested.json", scmAttested: false)
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: unattested, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: unattested, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
+        ))
+
+        // 3b. Altered attempt registry directory rejected fail-closed (`INT-04AAW` W2)
+        let altLedgerDir = tmpDir.appendingPathComponent("alternate_registry_bypass")
+        let alteredRegistry = try writeDescriptor(name: "desc_altreg.json", registryPath: altLedgerDir.path)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: alteredRegistry, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 4. Executable SHA-256 mismatch rejected fail-closed
         let badExec = try writeDescriptor(name: "desc_badexec.json", execHash: String(repeating: "a", count: 64))
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: badExec, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: badExec, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 5. Production path or symlink rejected fail-closed
         let prodDesc = try writeDescriptor(name: "desc_prod.json", disposableRoot: "/Users/computer/Library/Application Support/NodePocketBTCB2")
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: prodDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: prodDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
         let symlinkRoot = tmpDir.appendingPathComponent("symlink_root")
         try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: tmpDir)
         let symDesc = try writeDescriptor(name: "desc_sym.json", disposableRoot: symlinkRoot.appendingPathComponent("sub").path)
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: symDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: symDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 6. P2P port overlapping Exchange reserved range (28643-28646) rejected fail-closed
         let badPortDesc = try writeDescriptor(name: "desc_badport.json", p2pPort: 28644)
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: badPortDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: badPortDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         ))
 
         // 7. Non-0600 RPC credential file rejected fail-closed; valid 0600 loads user:pass cleanly
@@ -1192,8 +1243,8 @@ final class OptInHostCoordinatorTests: XCTestCase {
 
         // 8. Valid 0600 descriptor admits ONCE and constructs real H5DisposableNativeTestHostComposition
         let validDesc = try writeDescriptor(name: "desc_valid.json")
-        let (ctx, preparedRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: validDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        let (ctx, preparedRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: validDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         )
         XCTAssertEqual(ctx.attemptId, "h5-single-001")
         XCTAssertEqual(ctx.h3PassMsgId, "MSG:h3-pass-canonical-001")
@@ -1209,8 +1260,8 @@ final class OptInHostCoordinatorTests: XCTestCase {
         // 9. Replay of the SAME attempt_id (even with a fresh empty root) MUST fail closed atomically!
         let freshRoot2 = tmpDir.appendingPathComponent("fresh_root_2")
         let replayDesc = try writeDescriptor(name: "desc_replay.json", disposableRoot: freshRoot2.path)
-        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
-            descriptorURL: replayDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
+            descriptorURL: replayDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
         )) { err in
             guard case .staleAuthorityRejected = err as? WalletLinkError else {
                 return XCTFail("Expected staleAuthorityRejected on replayed attempt_id, got \(err)")

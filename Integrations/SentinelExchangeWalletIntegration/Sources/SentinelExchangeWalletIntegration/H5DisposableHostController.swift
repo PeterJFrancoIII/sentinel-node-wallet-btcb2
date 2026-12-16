@@ -20,6 +20,7 @@ public final class H5DisposableHostController: ObservableObject {
     public let sessionProvider: any LocalOperatorSessionProvider
     public let btcChainInstanceId: String
     private let clock: @Sendable () -> Int64
+    private var isProofInFlight: Bool = false
 
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var activeRecord: WalletLinkPairingRecord?
@@ -200,7 +201,14 @@ public final class H5DisposableHostController: ObservableObject {
 
     @discardableResult
     public func approveAndProve(walletPassphrase: String) async throws -> (record: WalletLinkPairingRecord, artifact: WalletOwnershipProofArtifact) {
-        _ = try await requireFreshOperatorSession()
+        // W3: Disallow concurrent reuse and capture + consume the matching snapshot BEFORE the first await!
+        guard isAuthenticated else {
+            invalidateDisplayedChallenge()
+            throw WalletLinkError.unauthenticated("Fresh active local operator session required.")
+        }
+        guard !isProofInFlight else {
+            throw WalletLinkError.staleAuthorityRejected("An ownership proof request is already in flight; concurrent reuse denied.")
+        }
         guard let rec = activeRecord else {
             throw WalletLinkError.staleAuthorityRejected("No active pairing record.")
         }
@@ -218,11 +226,13 @@ public final class H5DisposableHostController: ObservableObject {
             invalidateDisplayedChallenge(reason: "Displayed challenge snapshot mismatch; failing closed.")
             throw WalletLinkError.staleAuthorityRejected("Displayed challenge snapshot does not match currently displayed challenge.")
         }
-        // Consume snapshot & reset confirmation toggle atomically regardless of outcome.
-        defer {
-            displayedSnapshot = nil
-            userConfirmedNonSpending = false
-        }
+        // Consume snapshot & reset confirmation BEFORE any suspension point (await)!
+        isProofInFlight = true
+        displayedSnapshot = nil
+        userConfirmedNonSpending = false
+        defer { isProofInFlight = false }
+
+        _ = try await requireFreshOperatorSession()
         let result = try await hostCoordinator.approveAndProve(
             for: rec,
             displayedChallenge: snapshot,

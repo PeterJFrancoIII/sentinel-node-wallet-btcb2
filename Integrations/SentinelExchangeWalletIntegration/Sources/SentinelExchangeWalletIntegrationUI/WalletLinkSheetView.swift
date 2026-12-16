@@ -79,7 +79,10 @@ public struct WalletLinkSheetView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                Button("Close") { dismiss() }
+                Button("Close") {
+                    onCancelDisplayedChallenge?()
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
             }
 
@@ -223,6 +226,9 @@ public struct WalletLinkSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 520, idealWidth: 560)
+        .onDisappear {
+            onCancelDisplayedChallenge?()
+        }
     }
 
     private func infoRow(_ label: String, _ value: String) -> some View {

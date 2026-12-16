@@ -202,11 +202,12 @@ public enum H5ExchangeSanitizedManifestLoader {
         guard try reqStr(root, "manifest_id") == H5SanitizedManifestContext.requiredManifestId,
               try reqStr(root, "attempt_id") == expectedAttemptId,
               try reqStr(root, "scope") == "REGTEST_FIXTURE_ONLY",
+              try reqStr(root, "live_fixture_role") == "maker_only_synthetic",
               try reqBool(root, "authoritative") == false,
               try reqBool(root, "proof_profile_ratified") == false,
               try reqBool(root, "trading_enabled") == false,
               try reqBool(root, "distinct_checkpoints_verified") == true else {
-            throw WalletLinkError.staleAuthorityRejected("H5 manifest mandatory scope/attempt/authority gates failed.")
+            throw WalletLinkError.staleAuthorityRejected("H5 manifest mandatory scope/role/attempt/authority gates failed.")
         }
         let origin = try reqStr(root, "exchange_origin")
         let ledgers = try reqObj(root, "ledgers")
@@ -215,16 +216,20 @@ public enum H5ExchangeSanitizedManifestLoader {
 
         guard try reqStr(btcb2, "chain_id") == "BTCB2",
               try reqStr(btcb2, "network") == "regtest",
+              try reqInt(btcb2, "checkpoint_height") == 101,
               try reqStr(btcb2, "observer_subversion") == H5SanitizedManifestContext.requiredKnotsSubversion,
-              try reqBool(btcb2, "observer_verified_via_rpc") == true else {
-            throw WalletLinkError.chainMismatch(expected: "BTCB2 regtest Knots 29.4.3", actual: "invalid ledgers.BTCB2")
+              try reqBool(btcb2, "observer_verified_via_rpc") == true,
+              try reqStr(btcb2, "p2p_peer") == "127.0.0.1:28644" else {
+            throw WalletLinkError.chainMismatch(expected: "BTCB2 regtest height=101 Knots 29.4.3 peer=127.0.0.1:28644", actual: "invalid ledgers.BTCB2")
         }
         guard try reqStr(btc, "chain_id") == "BTC",
               try reqStr(btc, "network") == "regtest",
+              try reqInt(btc, "checkpoint_height") == 101,
               try reqStr(btc, "observer_subversion") == H5SanitizedManifestContext.requiredCoreSubversion,
               try reqBool(btc, "distinct_bitcoin_core_binary") == true,
-              try reqBool(btc, "observer_verified_via_rpc") == true else {
-            throw WalletLinkError.chainMismatch(expected: "BTC regtest Core 30.5.0", actual: "invalid ledgers.BTC")
+              try reqBool(btc, "observer_verified_via_rpc") == true,
+              try reqStr(btc, "p2p_peer") == "127.0.0.1:28646" else {
+            throw WalletLinkError.chainMismatch(expected: "BTC regtest height=101 Core 30.5.0 peer=127.0.0.1:28646", actual: "invalid ledgers.BTC")
         }
 
         let btcb2Height = try reqInt(btcb2, "checkpoint_height")
@@ -282,12 +287,21 @@ public struct H5LocalReleaseDescriptor: Sendable, Equatable {
 /// canonical fresh owned disposable root (no symlinks / no production data), exact manifest/ledger identity,
 /// and atomic single-attempt consumption BEFORE any network operation (`INT-04ZW` W2).
 public enum H5LaunchAdmissionGate {
+    /// One canonical fixed owner-only durable attempt registry outside disposable temp cleanup
+    /// and outside production `~/Library/Application Support/NodePocketBTCB2` (`INT-04AAW` W2).
+    /// Callers CANNOT swap this directory via environment variables to reset single-attempt replay protection.
+    public static var canonicalAttemptRegistryURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".sentinel-h5-attempt-registry", isDirectory: true)
+    }
+
     private static let allowedDescriptorKeys: Set<String> = [
         "schema_version",
         "scm_readback_attested_by_operator",
         "h3_pass_msg_id",
         "architect_release_msg_id",
         "attempt_id",
+        "canonical_attempt_registry_path",
         "expected_exchange_commit",
         "expected_wallet_commit",
         "expected_executable_sha256",
@@ -409,13 +423,25 @@ public enum H5LaunchAdmissionGate {
         close(fd)
     }
 
-    /// Full admission verification: validates protected local descriptor, verifies executable SHA-256,
-    /// verifies manifest + CA DER SHA-256 and exact schema/heights/anchors/ports, prepares fresh disposable root,
-    /// and atomically consumes the single attempt BEFORE returning a verified `H5SanitizedManifestContext`.
+    /// Public production admission entry: ALWAYS binds to `H5LaunchAdmissionGate.canonicalAttemptRegistryURL`
+    /// (no environment-variable override permitted).
     public static func admitAndConsumeSingleAttempt(
         descriptorURL: URL,
+        executableURL: URL
+    ) throws -> (context: H5SanitizedManifestContext, disposableRoot: URL) {
+        try admitAndConsumeSingleAttemptInternal(
+            descriptorURL: descriptorURL,
+            executableURL: executableURL,
+            canonicalRegistryURL: canonicalAttemptRegistryURL,
+            allowedTempBasePrefixes: nil
+        )
+    }
+
+    /// Internal test-only entry allowing an isolated temp registry in unit tests without mutating `~/.sentinel-h5-attempt-registry`.
+    internal static func admitAndConsumeSingleAttemptInternal(
+        descriptorURL: URL,
         executableURL: URL,
-        attemptLedgerDirectory: URL,
+        canonicalRegistryURL: URL,
         allowedTempBasePrefixes: [String]? = nil
     ) throws -> (context: H5SanitizedManifestContext, disposableRoot: URL) {
         try verifyRegularOwnedFile(at: descriptorURL, requireMode0600: true)
@@ -465,6 +491,12 @@ public enum H5LaunchAdmissionGate {
         }
 
         let attemptId = try reqStr("attempt_id")
+        let descriptorRegistryPath = try reqStr("canonical_attempt_registry_path")
+        guard descriptorRegistryPath == canonicalRegistryURL.path else {
+            throw WalletLinkError.staleAuthorityRejected(
+                "Altered or non-canonical attempt registry path rejected fail-closed (expected '\(canonicalRegistryURL.path)', got '\(descriptorRegistryPath)')."
+            )
+        }
         let expectedExchangeCommit = try reqStr("expected_exchange_commit").lowercased()
         let expectedWalletCommit = try reqStr("expected_wallet_commit").lowercased()
         let expectedExecSHA = try reqStr("expected_executable_sha256").lowercased()
@@ -542,8 +574,8 @@ public enum H5LaunchAdmissionGate {
             allowedTempBasePrefixes: allowedTempBasePrefixes
         )
 
-        // Atomically consume the single attempt BEFORE any network operation can occur.
-        try consumeSingleAttemptAtomically(attemptId: attemptId, ledgerDirectory: attemptLedgerDirectory)
+        // Atomically consume the single attempt in the canonical fixed registry BEFORE any network operation can occur.
+        try consumeSingleAttemptAtomically(attemptId: attemptId, ledgerDirectory: canonicalRegistryURL)
 
         return (boundContext, freshRoot)
     }

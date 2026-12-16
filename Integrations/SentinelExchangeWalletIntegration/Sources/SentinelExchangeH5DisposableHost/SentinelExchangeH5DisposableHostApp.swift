@@ -55,7 +55,6 @@ struct SentinelExchangeH5DisposableHostApp: App {
         }
         do {
             let descriptorURL = URL(fileURLWithPath: try req("SENTINEL_H5_RELEASE_DESCRIPTOR_PATH"))
-            let ledgerDirURL = URL(fileURLWithPath: try req("SENTINEL_H5_ATTEMPT_LEDGER_DIR"))
             let rpcCredsURL = URL(fileURLWithPath: try req("SENTINEL_H5_RPC_CREDS_FILE"))
 
             let executableURL: URL
@@ -67,8 +66,7 @@ struct SentinelExchangeH5DisposableHostApp: App {
 
             let (manifest, freshRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
                 descriptorURL: descriptorURL,
-                executableURL: executableURL,
-                attemptLedgerDirectory: ledgerDirURL
+                executableURL: executableURL
             )
             let rpcCreds = try H5RPCCredentialLoader.loadFromProtectedFile(at: rpcCredsURL)
 
@@ -159,7 +157,9 @@ private struct H5DisposableHostRootView: View {
         }
         .padding(20)
         .frame(minWidth: 640, minHeight: 340)
-        .sheet(isPresented: $showWalletLinkSheet) {
+        .sheet(isPresented: $showWalletLinkSheet, onDismiss: {
+            controller.cancelDisplayedChallenge()
+        }) {
             if let manifest = controller.composition?.manifest {
                 WalletLinkSheetView(
                     ownerUsername: manifest.disposableOperatorUsername,
