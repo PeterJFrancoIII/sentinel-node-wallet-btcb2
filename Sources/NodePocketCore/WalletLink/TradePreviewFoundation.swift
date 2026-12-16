@@ -504,8 +504,10 @@ public struct CanonicalIntentProjectionV1: Codable, Sendable, Equatable {
             throw TradePreviewError.economicPolicyViolation("Authorized funder scriptPubKey lists must be non-empty")
         }
         for spk in authorizedBtcb2FunderSpks + authorizedBtcFunderSpks {
-            guard spk.hasPrefix("0014"), Self.isLowercaseHex(spk, length: 44) else {
-                throw TradePreviewError.economicPolicyViolation("Authorized funder SPK must be 22-byte P2WPKH hex (0014 + 40 hex)")
+            let isP2WPKH = spk.hasPrefix("0014") && Self.isLowercaseHex(spk, length: 44)
+            let isP2WSH = spk.hasPrefix("0020") && Self.isLowercaseHex(spk, length: 68)
+            guard isP2WPKH || isP2WSH else {
+                throw TradePreviewError.economicPolicyViolation("Authorized funder SPK must be SegWit v0 P2WPKH (0014 + 40 hex) or P2WSH (0020 + 64 hex)")
             }
         }
     }

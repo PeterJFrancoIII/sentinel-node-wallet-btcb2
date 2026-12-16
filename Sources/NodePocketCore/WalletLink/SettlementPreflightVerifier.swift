@@ -41,6 +41,8 @@ public struct OfflineBTCB2SettlementPlanReport: Sendable, Equatable {
     public let participantRole: TradePreviewParticipantRole
     public let btcb2ForkAnchor: String
     public let btcForkAnchor: String
+    public let canonicalSerializedBytesLen: Int
+    public let canonicalSerializedBytesHex: String
     public let canonicalIntentDigestHex: String
     public let makerAuthPrehashHex: String
     public let takerAuthPrehashHex: String
@@ -59,6 +61,7 @@ public struct OfflineBTCB2SettlementPlanReport: Sendable, Equatable {
     /// Explicit fail-closed disclosure: NodePocketCore has no audited secp256k1 dependency (CryptoKit lacks secp256k1).
     /// Compressed 33-byte prefix/length is checked structurally; full on-curve point validation requires an audited libsecp256k1 dependency or local Knots RPC.
     public let secp256k1CurvePointValidationAvailable: Bool = false
+    public let conformanceClassification: String = "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS"
     public let btcChainVerificationStatus: String = "EXTERNAL_UNAVAILABLE_SEPARATE_BTC_WALLET_REQUIRED"
     public let roleKeyOwnershipNote: String = "Existing participant_auth.rs binds MAKER to btcb2_refund_pubkey_hex and TAKER to btc_refund_pubkey_hex; a BTCB2 key does NOT prove BTC wallet ownership."
 }
@@ -150,12 +153,12 @@ public enum SettlementPreflightVerifier {
         return try encodeSegWitV0Bech32(hrp: "bcrt", program: sh)
     }
 
-    /// Reproduces exact binary length-prefixed SHA-256 digest matching `htlc_contract.rs::canonical_digest_hex`.
-    public static func canonicalIntentDigestHex(
+    /// Reproduces the exact binary length-prefixed preimage bytes hashed by `htlc_contract.rs::canonical_digest_hex`.
+    public static func canonicalIntentSerializedBytes(
         intent: CanonicalIntentProjectionV1,
         btcb2ForkAnchor: String,
         btcForkAnchor: String
-    ) throws -> String {
+    ) throws -> Data {
         guard WalletLinkConstants.isValidChainInstanceId(btcb2ForkAnchor) else {
             throw SettlementPreflightError.invalidAnchor("BTCB2 fork anchor must be 64 lowercase hex non-genesis hash")
         }
@@ -187,7 +190,7 @@ public enum SettlementPreflightVerifier {
             locktimeBlocks: btcLock
         )
 
-        var buf = Data(capacity: 1024)
+        var buf = Data(capacity: 1120)
         appendLP(&buf, Data(canonicalIntentDomainTag.utf8))
         appendLP(&buf, Data(intent.settlementId.utf8))
         appendLP(&buf, Data(intent.marketId.utf8))
@@ -225,7 +228,21 @@ public enum SettlementPreflightVerifier {
         for spk in intent.authorizedBtcFunderSpks {
             appendLP(&buf, Data(spk.utf8))
         }
-        return dataToHex(Data(SHA256.hash(data: buf)))
+        return buf
+    }
+
+    /// Reproduces exact binary length-prefixed SHA-256 digest matching `htlc_contract.rs::canonical_digest_hex`.
+    public static func canonicalIntentDigestHex(
+        intent: CanonicalIntentProjectionV1,
+        btcb2ForkAnchor: String,
+        btcForkAnchor: String
+    ) throws -> String {
+        let preimage = try canonicalIntentSerializedBytes(
+            intent: intent,
+            btcb2ForkAnchor: btcb2ForkAnchor,
+            btcForkAnchor: btcForkAnchor
+        )
+        return dataToHex(Data(SHA256.hash(data: preimage)))
     }
 
     /// Reproduces exact 32-byte tagged role prehash matching `participant_auth.rs::intent_authorization_prehash`.
@@ -261,11 +278,12 @@ public enum SettlementPreflightVerifier {
            claimed.lowercased() == previewDigest.lowercased() {
             throw SettlementPreflightError.previewDigestSubstitutionForbidden
         }
-        let computedDigest = try canonicalIntentDigestHex(
+        let preimage = try canonicalIntentSerializedBytes(
             intent: intent,
             btcb2ForkAnchor: btcb2ForkAnchor,
             btcForkAnchor: btcForkAnchor
         )
+        let computedDigest = dataToHex(Data(SHA256.hash(data: preimage)))
         if let claimed = claimedCanonicalDigestHex, claimed.lowercased() != computedDigest {
             throw SettlementPreflightError.canonicalDigestMismatch(expected: claimed.lowercased(), computed: computedDigest)
         }
@@ -290,6 +308,8 @@ public enum SettlementPreflightVerifier {
             participantRole: participantRole,
             btcb2ForkAnchor: btcb2ForkAnchor,
             btcForkAnchor: btcForkAnchor,
+            canonicalSerializedBytesLen: preimage.count,
+            canonicalSerializedBytesHex: dataToHex(preimage),
             canonicalIntentDigestHex: computedDigest,
             makerAuthPrehashHex: makerPrehash,
             takerAuthPrehashHex: takerPrehash,
@@ -304,61 +324,56 @@ public enum SettlementPreflightVerifier {
         )
     }
 
-    /// Strict offline conformance entrypoint (`INT-04ARW` W1).
-    /// Requires mandatory trusted `expectedFixtureSHA256Hex`, `expectedBTCB2ForkAnchor`, `expectedBTCForkAnchor`,
-    /// `expectedRole`, and `expectedCanonicalDigestHex` (never accepts an optional or unpinned digest).
-    /// Verifies raw artifact SHA-256, strict recursive JSON (no duplicate keys, no floats, safe integers),
-    /// mandatory non-spending scope flags, and exact byte-for-byte agreement on digest, both role prehashes,
-    /// both 13-op witnessScripts, both P2WSH SPKs/addresses, and role pubkey mappings.
+    /// Strict AST-only conformance entrypoint (`INT-04ACW` W1).
+    /// Zero `JSONSerialization` bridging — rejects unknown/duplicate keys at every nesting depth and
+    /// strictly rejects numeric-to-bool coercion (e.g., `1` for `true` or `0` for `false`).
     public static func verifyConformanceFixture(
         rawFixtureData: Data,
         expectedFixtureSHA256Hex: String,
         expectedBTCB2ForkAnchor: String,
         expectedBTCForkAnchor: String,
         expectedRole: TradePreviewParticipantRole,
-        expectedCanonicalDigestHex: String
+        expectedCanonicalDigestHex: String,
+        expectedSerializedBytesHex: String? = nil
     ) throws -> OfflineBTCB2SettlementPlanReport {
         let actualSHA = dataToHex(Data(SHA256.hash(data: rawFixtureData)))
         guard actualSHA == expectedFixtureSHA256Hex.lowercased() else {
             throw SettlementPreflightError.fixtureHashMismatch(expected: expectedFixtureSHA256Hex.lowercased(), actual: actualSHA)
         }
-        // Strict recursive raw-bytes parse (rejects nested duplicate keys, floats, and >2^53-1 integers)
-        _ = try TradePreviewCanonicalJSON.parseStrict(from: rawFixtureData)
+        let ast = try TradePreviewCanonicalJSON.parseStrict(from: rawFixtureData)
+        let root = try strictObjectMap(ast, context: "fixture root")
 
-        guard let root = try JSONSerialization.jsonObject(with: rawFixtureData, options: []) as? [String: Any] else {
-            throw SettlementPreflightError.fixtureConformanceMismatch("Fixture root must be a JSON object")
-        }
-        guard (root["scope"] as? String) == "OFFLINE_NONSPENDING_PREFLIGHT_ONLY",
-              (root["unsigned_only"] as? Bool) == true,
-              (root["authoritative"] as? Bool) == false,
-              (root["proof_profile_ratified"] as? Bool) == false,
-              (root["trading_enabled"] as? Bool) == false,
-              (root["contains_secrets_or_private_keys"] as? Bool) == false,
-              (root["network"] as? String) == "regtest",
-              (root["expected_bech32_hrp"] as? String) == "bcrt" else {
+        // Strict typed scope flags (exact .bool / .string AST nodes — zero numeric-bool coercion!)
+        guard try strictString(root, "scope") == "OFFLINE_NONSPENDING_PREFLIGHT_ONLY",
+              try strictBool(root, "unsigned_only") == true,
+              try strictBool(root, "authoritative") == false,
+              try strictBool(root, "proof_profile_ratified") == false,
+              try strictBool(root, "trading_enabled") == false,
+              try strictBool(root, "contains_secrets_or_private_keys") == false,
+              try strictString(root, "network") == "regtest",
+              try strictString(root, "expected_bech32_hrp") == "bcrt" else {
             throw SettlementPreflightError.invalidScopeFlag("Mandatory offline non-spending scope/authority flags failed")
         }
-        guard let anchors = root["fork_anchors"] as? [String: Any],
-              let b2Anchor = anchors["btcb2_fork_anchor_hash"] as? String,
-              let btcAnchor = anchors["btc_fork_anchor_hash"] as? String,
-              b2Anchor == expectedBTCB2ForkAnchor.lowercased(),
+
+        let anchors = try strictObjectMap(try requireField(root, "fork_anchors"), context: "fork_anchors")
+        let b2Anchor = try strictString(anchors, "btcb2_fork_anchor_hash")
+        let btcAnchor = try strictString(anchors, "btc_fork_anchor_hash")
+        guard b2Anchor == expectedBTCB2ForkAnchor.lowercased(),
               btcAnchor == expectedBTCForkAnchor.lowercased() else {
             throw SettlementPreflightError.invalidAnchor("Fixture fork_anchors do not match trusted expected anchors")
         }
-        guard let intentObj = root["intent"] else {
-            throw SettlementPreflightError.fixtureConformanceMismatch("Missing 'intent' object")
-        }
-        let intentData = try JSONSerialization.data(withJSONObject: intentObj, options: [])
-        let intent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: intentData)
 
-        guard let derived = root["derived"] as? [String: Any],
-              let fixtureDigest = derived["canonical_intent_digest_hex"] as? String,
-              let previewDigest = derived["preview_intent_json_sha256_hex"] as? String,
-              let b2Leg = derived["btcb2_leg"] as? [String: Any],
-              let btcLeg = derived["btc_leg"] as? [String: Any],
-              let prehashes = derived["role_authorization_prehashes"] as? [String: Any],
-              (prehashes["signatures_included"] as? Bool) == false else {
-            throw SettlementPreflightError.fixtureConformanceMismatch("Missing or invalid 'derived' section in fixture")
+        let intentVal = try requireField(root, "intent")
+        let intent = try decodeStrictIntent(fromAST: intentVal)
+
+        let derived = try strictObjectMap(try requireField(root, "derived"), context: "derived")
+        let fixtureDigest = try strictString(derived, "canonical_intent_digest_hex")
+        let previewDigest = try strictString(derived, "preview_intent_json_sha256_hex")
+        let b2Leg = try strictObjectMap(try requireField(derived, "btcb2_leg"), context: "derived.btcb2_leg")
+        let btcLeg = try strictObjectMap(try requireField(derived, "btc_leg"), context: "derived.btc_leg")
+        let prehashes = try strictObjectMap(try requireField(derived, "role_authorization_prehashes"), context: "derived.role_authorization_prehashes")
+        guard try strictBool(prehashes, "signatures_included") == false else {
+            throw SettlementPreflightError.invalidScopeFlag("signatures_included must be false")
         }
         guard fixtureDigest == expectedCanonicalDigestHex.lowercased() else {
             throw SettlementPreflightError.canonicalDigestMismatch(expected: expectedCanonicalDigestHex.lowercased(), computed: fixtureDigest)
@@ -373,24 +388,179 @@ public enum SettlementPreflightVerifier {
             previewIntentSHA256Hex: previewDigest
         )
 
-        // Exact byte-for-byte assertions against every derived value in Exchange's authoritative fixture
-        guard (b2Leg["witness_script_hex"] as? String) == report.btcb2WitnessScriptHex,
-              (b2Leg["p2wsh_script_pubkey_hex"] as? String) == report.btcb2P2WSHScriptPubKeyHex,
-              (b2Leg["p2wsh_address_bcrt"] as? String) == report.btcb2P2WSHRegtestAddress else {
+        if let expectedBytes = expectedSerializedBytesHex {
+            guard report.canonicalSerializedBytesHex == expectedBytes.lowercased() else {
+                throw SettlementPreflightError.fixtureConformanceMismatch("Full canonical serialized preimage bytes mismatch")
+            }
+        }
+        guard try strictString(b2Leg, "witness_script_hex") == report.btcb2WitnessScriptHex,
+              try strictString(b2Leg, "p2wsh_script_pubkey_hex") == report.btcb2P2WSHScriptPubKeyHex,
+              try strictString(b2Leg, "p2wsh_address_bcrt") == report.btcb2P2WSHRegtestAddress else {
             throw SettlementPreflightError.fixtureConformanceMismatch("BTCB2 leg derived script/SPK/address mismatch")
         }
-        guard (btcLeg["witness_script_hex"] as? String) == report.btcWitnessScriptHex,
-              (btcLeg["p2wsh_script_pubkey_hex"] as? String) == report.btcP2WSHScriptPubKeyHex,
-              (btcLeg["p2wsh_address_bcrt"] as? String) == report.btcP2WSHRegtestAddress else {
+        guard try strictString(btcLeg, "witness_script_hex") == report.btcWitnessScriptHex,
+              try strictString(btcLeg, "p2wsh_script_pubkey_hex") == report.btcP2WSHScriptPubKeyHex,
+              try strictString(btcLeg, "p2wsh_address_bcrt") == report.btcP2WSHRegtestAddress else {
             throw SettlementPreflightError.fixtureConformanceMismatch("BTC leg derived script/SPK/address mismatch")
         }
-        guard (prehashes["maker_prehash_hex"] as? String) == report.makerAuthPrehashHex,
-              (prehashes["taker_prehash_hex"] as? String) == report.takerAuthPrehashHex,
-              (prehashes["maker_verifying_pubkey_hex"] as? String) == report.makerAuthPubkeyHex,
-              (prehashes["taker_verifying_pubkey_hex"] as? String) == report.takerAuthPubkeyHex else {
+        guard try strictString(prehashes, "maker_prehash_hex") == report.makerAuthPrehashHex,
+              try strictString(prehashes, "taker_prehash_hex") == report.takerAuthPrehashHex,
+              try strictString(prehashes, "maker_verifying_pubkey_hex") == report.makerAuthPubkeyHex,
+              try strictString(prehashes, "taker_verifying_pubkey_hex") == report.takerAuthPubkeyHex else {
             throw SettlementPreflightError.fixtureConformanceMismatch("Role prehash or verifying pubkey mapping mismatch")
         }
         return report
+    }
+
+    /// Strict AST-only conformance verifier for Exchange's supplemental distinct-four-key + full-bytes fixture (`INT-04ACW` W1).
+    public static func verifySupplementalFourKeyFixture(
+        rawSupplementalData: Data,
+        expectedSupplementalSHA256Hex: String,
+        expectedGoldenSHA256Hex: String,
+        expectedGoldenSerializedBytesLen: Int,
+        expectedFourKeySerializedBytesLen: Int,
+        expectedFourKeyCanonicalDigestHex: String,
+        expectedRole: TradePreviewParticipantRole
+    ) throws -> (goldenBytesHex: String, fourKeyReport: OfflineBTCB2SettlementPlanReport) {
+        let actualSHA = dataToHex(Data(SHA256.hash(data: rawSupplementalData)))
+        guard actualSHA == expectedSupplementalSHA256Hex.lowercased() else {
+            throw SettlementPreflightError.fixtureHashMismatch(expected: expectedSupplementalSHA256Hex.lowercased(), actual: actualSHA)
+        }
+        let ast = try TradePreviewCanonicalJSON.parseStrict(from: rawSupplementalData)
+        let root = try strictObjectMap(ast, context: "supplemental fixture root")
+
+        guard try strictString(root, "scope") == "OFFLINE_NONSPENDING_PREFLIGHT_ONLY",
+              try strictBool(root, "unsigned_only") == true,
+              try strictBool(root, "authoritative") == false,
+              try strictBool(root, "proof_profile_ratified") == false,
+              try strictBool(root, "trading_enabled") == false,
+              try strictBool(root, "contains_secrets_or_private_keys") == false,
+              try strictString(root, "immutable_golden_fixture_sha256") == expectedGoldenSHA256Hex.lowercased() else {
+            throw SettlementPreflightError.invalidScopeFlag("Supplemental fixture mandatory scope/authority flags failed")
+        }
+
+        let goldenBytesObj = try strictObjectMap(try requireField(root, "golden_fixture_canonical_bytes"), context: "golden_fixture_canonical_bytes")
+        let goldenLen = try strictInt(goldenBytesObj, "canonical_serialized_bytes_len")
+        let goldenBytesHex = try strictString(goldenBytesObj, "canonical_serialized_bytes_hex")
+        guard Int(goldenLen) == expectedGoldenSerializedBytesLen, goldenBytesHex.count == expectedGoldenSerializedBytesLen * 2 else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Golden canonical serialized bytes length mismatch")
+        }
+
+        let fourKeyObj = try strictObjectMap(try requireField(root, "four_key_vector"), context: "four_key_vector")
+        let fkAnchors = try strictObjectMap(try requireField(fourKeyObj, "fork_anchors"), context: "four_key_vector.fork_anchors")
+        let b2Anchor = try strictString(fkAnchors, "btcb2_fork_anchor_hash")
+        let btcAnchor = try strictString(fkAnchors, "btc_fork_anchor_hash")
+
+        let fkIntent = try decodeStrictIntent(fromAST: try requireField(fourKeyObj, "intent"))
+        // Enforce all 4 participant pubkeys are strictly distinct in the 4-key vector
+        let fourPubkeys = Set([
+            fkIntent.btcb2ClaimPubkeyHex,
+            fkIntent.btcb2RefundPubkeyHex,
+            fkIntent.btcClaimPubkeyHex,
+            fkIntent.btcRefundPubkeyHex
+        ])
+        guard fourPubkeys.count == 4 else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Supplemental four-key vector must have 4 strictly distinct pubkeys")
+        }
+
+        let fkDerived = try strictObjectMap(try requireField(fourKeyObj, "derived"), context: "four_key_vector.derived")
+        let fkLen = try strictInt(fkDerived, "canonical_serialized_bytes_len")
+        let fkBytesHex = try strictString(fkDerived, "canonical_serialized_bytes_hex")
+        let fkDigest = try strictString(fkDerived, "canonical_intent_digest_hex")
+        let fkPreviewDigest = try strictString(fkDerived, "preview_intent_json_sha256_hex")
+        let fkB2Leg = try strictObjectMap(try requireField(fkDerived, "btcb2_leg"), context: "four_key_vector.derived.btcb2_leg")
+        let fkBtcLeg = try strictObjectMap(try requireField(fkDerived, "btc_leg"), context: "four_key_vector.derived.btc_leg")
+        let fkPrehashes = try strictObjectMap(try requireField(fkDerived, "role_authorization_prehashes"), context: "four_key_vector.derived.role_authorization_prehashes")
+        guard try strictBool(fkPrehashes, "signatures_included") == false else {
+            throw SettlementPreflightError.invalidScopeFlag("four_key_vector signatures_included must be false")
+        }
+        guard Int(fkLen) == expectedFourKeySerializedBytesLen,
+              fkDigest == expectedFourKeyCanonicalDigestHex.lowercased() else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Four-key canonical bytes len or digest mismatch")
+        }
+
+        let report = try verifyUnsignedBTCB2SettlementPlan(
+            intent: fkIntent,
+            btcb2ForkAnchor: b2Anchor,
+            btcForkAnchor: btcAnchor,
+            participantRole: expectedRole,
+            claimedCanonicalDigestHex: expectedFourKeyCanonicalDigestHex.lowercased(),
+            previewIntentSHA256Hex: fkPreviewDigest
+        )
+
+        guard report.canonicalSerializedBytesLen == expectedFourKeySerializedBytesLen,
+              report.canonicalSerializedBytesHex == fkBytesHex.lowercased() else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Four-key full 1079-byte preimage mismatch")
+        }
+        guard try strictString(fkB2Leg, "witness_script_hex") == report.btcb2WitnessScriptHex,
+              try strictString(fkB2Leg, "p2wsh_script_pubkey_hex") == report.btcb2P2WSHScriptPubKeyHex,
+              try strictString(fkB2Leg, "p2wsh_address_bcrt") == report.btcb2P2WSHRegtestAddress else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Four-key BTCB2 leg mismatch")
+        }
+        guard try strictString(fkBtcLeg, "witness_script_hex") == report.btcWitnessScriptHex,
+              try strictString(fkBtcLeg, "p2wsh_script_pubkey_hex") == report.btcP2WSHScriptPubKeyHex,
+              try strictString(fkBtcLeg, "p2wsh_address_bcrt") == report.btcP2WSHRegtestAddress else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Four-key BTC leg mismatch")
+        }
+        guard try strictString(fkPrehashes, "maker_prehash_hex") == report.makerAuthPrehashHex,
+              try strictString(fkPrehashes, "taker_prehash_hex") == report.takerAuthPrehashHex,
+              try strictString(fkPrehashes, "maker_verifying_pubkey_hex") == report.makerAuthPubkeyHex,
+              try strictString(fkPrehashes, "taker_verifying_pubkey_hex") == report.takerAuthPubkeyHex else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Four-key role prehash or verifying pubkey mismatch")
+        }
+        return (goldenBytesHex, report)
+    }
+
+    // MARK: - Strict AST Decoding Helpers (Zero JSONSerialization Numeric-Bool Coercion)
+
+    private static let allowedIntentKeys: Set<String> = Set(CanonicalIntentProjectionV1.CodingKeys.allCases.map(\.rawValue))
+    private static let allowedQtyKeys: Set<String> = Set(TradePreviewQuantityV1.CodingKeys.allCases.map(\.rawValue))
+
+    private static func strictObjectMap(_ val: TradePreviewCanonicalJSON.Value, context: String) throws -> [String: TradePreviewCanonicalJSON.Value] {
+        guard case .object(let members) = val else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("\(context) must be a JSON object")
+        }
+        var map: [String: TradePreviewCanonicalJSON.Value] = [:]
+        for m in members { map[m.key] = m.value }
+        return map
+    }
+
+    private static func requireField(_ map: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> TradePreviewCanonicalJSON.Value {
+        guard let v = map[key] else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Missing required key '\(key)'")
+        }
+        return v
+    }
+
+    private static func strictString(_ map: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> String {
+        guard case .string(let s) = try requireField(map, key) else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Key '\(key)' must be a JSON string")
+        }
+        return s
+    }
+
+    private static func strictBool(_ map: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> Bool {
+        guard case .bool(let b) = try requireField(map, key) else {
+            throw SettlementPreflightError.invalidScopeFlag("Key '\(key)' must be a strict JSON boolean (numeric coercion forbidden)")
+        }
+        return b
+    }
+
+    private static func strictInt(_ map: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> Int64 {
+        guard case .integer(let n) = try requireField(map, key) else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Key '\(key)' must be a safe JSON integer")
+        }
+        return n
+    }
+
+    private static func decodeStrictIntent(fromAST intentAST: TradePreviewCanonicalJSON.Value) throws -> CanonicalIntentProjectionV1 {
+        let intentMap = try TradePreviewCanonicalJSON.validateExactObjectKeys(intentAST, allowedKeys: allowedIntentKeys, context: "intent")
+        guard let qtyAST = intentMap["qty"] else {
+            throw SettlementPreflightError.fixtureConformanceMismatch("Missing 'qty' inside intent")
+        }
+        _ = try TradePreviewCanonicalJSON.validateExactObjectKeys(qtyAST, allowedKeys: allowedQtyKeys, context: "intent.qty")
+        let canonical = TradePreviewCanonicalJSON.canonicalJSONString(for: intentAST)
+        return try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: Data(canonical.utf8))
     }
 
     // MARK: - Binary & Bech32 Helpers
