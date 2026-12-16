@@ -1,0 +1,101 @@
+{
+  "fixture_id": "sentinel-wallet-link-v1-trade-preview-golden-int03",
+  "contract_ref": "MSG:sentinel-integration-int03-trade-preview-contract-and-a2-disposition-20261216-gpt62-15",
+  "warning": "NON-AUTHORITATIVE SYNTHETIC REGTEST FIXTURE ONLY — NO ORDER ENTRY, NO BALANCE RESERVATION, NO SIGNING, NO PREIMAGE, NO BROADCAST, NO SPENDING, NO REAL FUNDS.",
+  "canonical_settlement_source_paths": [
+    "spikes/wo007p_settlement_model/src/htlc_contract.rs",
+    "spikes/wo007p_settlement_model/src/htlc_node_observer.rs",
+    "spikes/wo007p_settlement_model/src/durable_htlc_aggregate.rs",
+    "backend/src/trade_preview_v1.rs"
+  ],
+  "schema_policy": {
+    "json_canonicalization": "UTF-8 RFC 8785 (sorted keys, zero whitespace, ASCII-only identifiers, no duplicate or unknown keys)",
+    "integer_policy": "Exact JSON integers ONLY (zero floating-point); all integers strictly <= 9007199254740991 (2^53 - 1); overflow rejected fail-closed",
+    "candidate_b_grid": {
+      "market_id": "BTCB2-BTC",
+      "policy_version": "SENTINEL_HTLC_INTENT_POLICY_V1",
+      "base_lot_atomic": 10000000,
+      "quote_quantum_atomic": 1,
+      "dust_floor_p2wsh_sats": 330,
+      "min_recovery_reserve_sats": 1000,
+      "min_cross_chain_deadline_margin_secs": 1800
+    },
+    "distinct_chain_instances_required": "btcb2_chain_instance_id and btc_chain_instance_id MUST each be 64-char lowercase hex non-genesis checkpoint hashes and MUST NOT be equal",
+    "authority_gates": {
+      "authoritative": false,
+      "proof_profile_ratified": false,
+      "trading_enabled": false,
+      "btc_wallet_supported_by_knots_wallet": false
+    }
+  },
+  "intent_canonical_json": "{\"authorized_btc_funder_spks\":[\"0014751e76e8199196d454941c45d1b3a323f1433bd6\"],\"authorized_btcb2_funder_spks\":[\"0014fc7250a211deddc70ee5a2738de5f07817351cef\"],\"btc_claim_dest_addr\":\"bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw\",\"btc_claim_pubkey_hex\":\"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5\",\"btc_expected_deadline_unix_s\":1765706400,\"btc_max_fee_cumulative_sats\":3000,\"btc_max_fee_per_phase_sats\":1500,\"btc_recovery_reserve_sats\":2000,\"btc_refund_dest_addr\":\"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080\",\"btc_refund_locktime_blocks\":180,\"btc_refund_pubkey_hex\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",\"btcb2_claim_dest_addr\":\"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080\",\"btcb2_claim_pubkey_hex\":\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",\"btcb2_expected_deadline_unix_s\":1765710000,\"btcb2_max_fee_cumulative_sats\":3000,\"btcb2_max_fee_per_phase_sats\":1500,\"btcb2_recovery_reserve_sats\":2000,\"btcb2_refund_dest_addr\":\"bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw\",\"btcb2_refund_locktime_blocks\":250,\"btcb2_refund_pubkey_hex\":\"02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5\",\"hashlock_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"maker_id\":\"acctref_maker_synth_0001\",\"market_id\":\"BTCB2-BTC\",\"policy_version\":\"SENTINEL_HTLC_INTENT_POLICY_V1\",\"qty\":{\"base_atomic\":50000000,\"price_ticks\":1000,\"qty_lots\":5,\"quote_atomic\":5000},\"settlement_id\":\"synth-settle-int03-0001\",\"taker_id\":\"acctref_taker_synth_0002\"}",
+  "envelope": {
+    "account_ref": "acctref_maker_synth_0001",
+    "authoritative": false,
+    "btc_chain_instance_id": "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39",
+    "btc_leg_disclosure": "BTC leg requires an independent supported BTC wallet; Knots Wallet controls BTCB2 only and BTC verification is unavailable unless independently evidenced.",
+    "btcb2_chain_instance_id": "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b",
+    "expires_at_ms": 1765700300000,
+    "intent": {
+      "authorized_btc_funder_spks": [
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+      ],
+      "authorized_btcb2_funder_spks": [
+        "0014fc7250a211deddc70ee5a2738de5f07817351cef"
+      ],
+      "btc_claim_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+      "btc_claim_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "btc_expected_deadline_unix_s": 1765706400,
+      "btc_max_fee_cumulative_sats": 3000,
+      "btc_max_fee_per_phase_sats": 1500,
+      "btc_recovery_reserve_sats": 2000,
+      "btc_refund_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+      "btc_refund_locktime_blocks": 180,
+      "btc_refund_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "btcb2_claim_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+      "btcb2_claim_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "btcb2_expected_deadline_unix_s": 1765710000,
+      "btcb2_max_fee_cumulative_sats": 3000,
+      "btcb2_max_fee_per_phase_sats": 1500,
+      "btcb2_recovery_reserve_sats": 2000,
+      "btcb2_refund_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+      "btcb2_refund_locktime_blocks": 250,
+      "btcb2_refund_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "hashlock_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "maker_id": "acctref_maker_synth_0001",
+      "market_id": "BTCB2-BTC",
+      "policy_version": "SENTINEL_HTLC_INTENT_POLICY_V1",
+      "qty": {
+        "base_atomic": 50000000,
+        "price_ticks": 1000,
+        "qty_lots": 5,
+        "quote_atomic": 5000
+      },
+      "settlement_id": "synth-settle-int03-0001",
+      "taker_id": "acctref_taker_synth_0002"
+    },
+    "intent_sha256": "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652",
+    "mode": "REGTEST_FIXTURE_ONLY",
+    "network": "regtest",
+    "operation": "trade.preview",
+    "origin": "https://localhost:18443",
+    "pairing_id": "pair_int03_synth_0001",
+    "participant_role": "maker",
+    "protocol": "sentinel-wallet-link/v1",
+    "request_id": "req_int03_preview_0001"
+  },
+  "deterministic_expected_outcomes": {
+    "valid_preview": "ACCEPTED_READ_ONLY_NON_AUTHORITATIVE (intent_sha256 == 1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652, authoritative == false, trading_enabled == false)",
+    "duplicate_nested_json_key": "REJECTED (DUPLICATE_JSON_KEY)",
+    "unknown_json_key": "REJECTED (INVALID_SCHEMA)",
+    "tampered_intent_field": "REJECTED (INTENT_DIGEST_MISMATCH or CANONICAL_INTENT_INVALID)",
+    "candidate_b_grid_mismatch": "REJECTED (CANONICAL_INTENT_INVALID)",
+    "deadline_margin_under_1800s": "REJECTED (CANONICAL_INTENT_INVALID)",
+    "safe_integer_overflow": "REJECTED (INTEGER_OVERFLOW_UNSAFE_JSON)",
+    "wrong_role_or_account_or_origin": "REJECTED (PARTICIPANT_ROLE_MISMATCH / ACCOUNT_REF_MISMATCH / ORIGIN_MISMATCH)",
+    "mainnet_or_genesis_or_shared_chain_instance": "REJECTED (UNSUPPORTED_NETWORK / INVALID_BTCB2_CHAIN_INSTANCE / SHARED_CHAIN_INSTANCE_FORBIDDEN)",
+    "expired_preview": "REJECTED (PREVIEW_EXPIRED)",
+    "mismatched_request_id_replay": "REJECTED (PREVIEW_REQUEST_ID_CONFLICT)",
+    "unsupported_capability": "REJECTED (UNSUPPORTED_CAPABILITY)"
+  }
+}

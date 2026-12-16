@@ -297,6 +297,11 @@ final class WalletLinkTests: XCTestCase {
         }
     }
 
+    private struct MockSessionProvider: LocalOperatorSessionProvider {
+        let session: @Sendable () -> WalletAuthCapability?
+        func currentActiveSession() async -> WalletAuthCapability? { session() }
+    }
+
     func testOwnershipProofEnforcesRequestBoundConsentRealAuthZeroRPCSideEffectsAndReplayGuard() async throws {
         final class SpyRPCProtocol: URLProtocol {
             nonisolated(unsafe) static var recordedMethods: [String] = []
@@ -385,6 +390,8 @@ final class WalletLinkTests: XCTestCase {
         let expiresAtMs: Int64 = nowMs + 120_000
         let sessionId = UUID()
         let sessionExpiresAtMs: Int64 = nowMs + 300_000
+        let activeSession = WalletAuthCapability(id: sessionId, username: "alice", expiresAt: Date(timeIntervalSince1970: Double(sessionExpiresAtMs) / 1000.0))
+        let validSessionProvider = MockSessionProvider { activeSession }
         let checkpoint = try WalletLinkChainCheckpoint(checkpointHeight: 101, chainInstanceId: Self.sampleCheckpointHash)
         SpyRPCProtocol.checkpointHash = Self.sampleCheckpointHash
         SpyRPCProtocol.cannedProofBase64 = Self.historicalExchangeProofB64
@@ -436,14 +443,13 @@ final class WalletLinkTests: XCTestCase {
             rpcClient: rpc,
             checkpoint: checkpoint,
             authorizer: MockProofAuthorizer(result: .success(false)),
+            sessionProvider: validSessionProvider,
             clock: { nowMs }
         )
         do {
             _ = try await deniedService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: validConsent,
-                activeSessionId: sessionId,
-                activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: "test_wallet",
@@ -462,14 +468,13 @@ final class WalletLinkTests: XCTestCase {
             rpcClient: rpc,
             checkpoint: checkpoint,
             authorizer: MockProofAuthorizer(result: .failure(KeychainError.userPresenceCanceled)),
+            sessionProvider: validSessionProvider,
             clock: { nowMs }
         )
         do {
             _ = try await canceledService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: validConsent,
-                activeSessionId: sessionId,
-                activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: "test_wallet",
@@ -488,6 +493,7 @@ final class WalletLinkTests: XCTestCase {
             rpcClient: rpc,
             checkpoint: checkpoint,
             authorizer: MockProofAuthorizer(result: .success(true)),
+            sessionProvider: validSessionProvider,
             clock: { nowMs }
         )
         let badConsents: [OwnershipProofConsent] = [
@@ -504,8 +510,6 @@ final class WalletLinkTests: XCTestCase {
                 _ = try await allowService.generateNonSpendingOwnershipProof(
                     challenge: challenge,
                     consent: badConsent,
-                    activeSessionId: sessionId,
-                    activeSessionExpiresAtMs: sessionExpiresAtMs,
                     expectedOrigin: origin,
                     expectedPairingId: pairingId,
                     walletName: "test_wallet",
@@ -520,13 +524,12 @@ final class WalletLinkTests: XCTestCase {
         }
 
         // 3b. Expired active operator session -> ZERO RPC side effects
+        let expiredSessionService = WalletOwnershipProofService(rpcClient: rpc, checkpoint: checkpoint, authorizer: MockProofAuthorizer(result: .success(true)), sessionProvider: MockSessionProvider { WalletAuthCapability(id: sessionId, username: "alice", expiresAt: Date(timeIntervalSince1970: Double(nowMs - 1) / 1000.0)) }, clock: { nowMs })
         SpyRPCProtocol.recordedMethods = []
         do {
-            _ = try await allowService.generateNonSpendingOwnershipProof(
+            _ = try await expiredSessionService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: validConsent,
-                activeSessionId: sessionId,
-                activeSessionExpiresAtMs: nowMs - 1,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: "test_wallet",
@@ -552,7 +555,6 @@ final class WalletLinkTests: XCTestCase {
             do {
                 _ = try await allowService.generateNonSpendingOwnershipProof(
                     challenge: challenge, consent: validConsent,
-                    activeSessionId: sessionId, activeSessionExpiresAtMs: sessionExpiresAtMs,
                     expectedOrigin: origin, expectedPairingId: pairingId,
                     walletName: "test_wallet", ownerUsername: "alice",
                     walletPassphrase: "pass", pairingStore: store
@@ -581,13 +583,13 @@ final class WalletLinkTests: XCTestCase {
                 raceClock.now = expiresAtMs + 1 // advance past expiry while operator is in OS prompt
                 return true
             },
+            sessionProvider: validSessionProvider,
             clock: { raceClock.now }
         )
         SpyRPCProtocol.recordedMethods = []
         do {
             _ = try await expireDuringPromptService.generateNonSpendingOwnershipProof(
                 challenge: challenge, consent: validConsent,
-                activeSessionId: sessionId, activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin, expectedPairingId: pairingId,
                 walletName: "test_wallet", ownerUsername: "alice",
                 walletPassphrase: "pass", pairingStore: store
@@ -606,13 +608,13 @@ final class WalletLinkTests: XCTestCase {
                 _ = try store.revokeLocally(pairingId: pairingId, ownerUsername: "alice", walletName: "test_wallet")
                 return true
             },
+            sessionProvider: validSessionProvider,
             clock: { nowMs }
         )
         SpyRPCProtocol.recordedMethods = []
         do {
             _ = try await revokeDuringPromptService.generateNonSpendingOwnershipProof(
                 challenge: challenge, consent: validConsent,
-                activeSessionId: sessionId, activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin, expectedPairingId: pairingId,
                 walletName: "test_wallet", ownerUsername: "alice",
                 walletPassphrase: "pass", pairingStore: store
@@ -649,7 +651,6 @@ final class WalletLinkTests: XCTestCase {
         do {
             _ = try await allowService.generateNonSpendingOwnershipProof(
                 challenge: relockChallenge, consent: relockConsent,
-                activeSessionId: sessionId, activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin, expectedPairingId: pairingId,
                 walletName: "test_wallet", ownerUsername: "alice",
                 walletPassphrase: "pass", pairingStore: store
@@ -665,8 +666,6 @@ final class WalletLinkTests: XCTestCase {
         let artifact = try await allowService.generateNonSpendingOwnershipProof(
             challenge: challenge,
             consent: validConsent,
-            activeSessionId: sessionId,
-            activeSessionExpiresAtMs: sessionExpiresAtMs,
             expectedOrigin: origin,
             expectedPairingId: pairingId,
             walletName: "test_wallet",
@@ -686,8 +685,6 @@ final class WalletLinkTests: XCTestCase {
             _ = try await allowService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: validConsent,
-                activeSessionId: sessionId,
-                activeSessionExpiresAtMs: sessionExpiresAtMs,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: "test_wallet",
@@ -863,6 +860,7 @@ final class WalletLinkTests: XCTestCase {
             rpcClient: rpc,
             checkpoint: checkpoint,
             authorizer: MockProofAuthorizer(result: .success(true)),
+            sessionProvider: MockSessionProvider { WalletAuthCapability(id: regtestSessionId, username: "alice", expiresAt: Date(timeIntervalSince1970: 1_893_456_000.0)) },
             clock: { 1_765_000_000_000 }
         )
         let regtestMsg = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: challenge)
@@ -886,8 +884,6 @@ final class WalletLinkTests: XCTestCase {
             _ = try await proofService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: regtestConsent,
-                activeSessionId: regtestSessionId,
-                activeSessionExpiresAtMs: 1_893_456_000_000,
                 serverSigningMessage: "sentinel-wallet-link/v1:address.prove\n{\"tampered\":true}",
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
@@ -904,8 +900,6 @@ final class WalletLinkTests: XCTestCase {
         let artifact = try await proofService.generateNonSpendingOwnershipProof(
             challenge: challenge,
             consent: regtestConsent,
-            activeSessionId: regtestSessionId,
-            activeSessionExpiresAtMs: 1_893_456_000_000,
             expectedOrigin: origin,
             expectedPairingId: pairingId,
             walletName: walletName,
@@ -932,8 +926,6 @@ final class WalletLinkTests: XCTestCase {
             _ = try await proofService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
                 consent: regtestConsent,
-                activeSessionId: regtestSessionId,
-                activeSessionExpiresAtMs: 1_893_456_000_000,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: walletName,

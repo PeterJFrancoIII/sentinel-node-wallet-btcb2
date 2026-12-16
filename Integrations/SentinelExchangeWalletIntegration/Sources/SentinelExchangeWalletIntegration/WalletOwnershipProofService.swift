@@ -1,10 +1,30 @@
 import Foundation
 import NodePocketCore
 
+/// Authoritative local operator session provider (`INT-04VW` W2).
+/// Eliminates caller-generated session IDs/expiries by reading the active `WalletAuthCapability`
+/// from root `NodePocketCore.WalletAuthCoordinator` without duplicating login or custody logic.
+public protocol LocalOperatorSessionProvider: Sendable {
+    func currentActiveSession() async -> WalletAuthCapability?
+}
+
+/// Production session provider backed directly by an authoritative `NodePocketCore.WalletAuthCoordinator` actor.
+/// Fails closed (`nil` session) if no authoritative coordinator is supplied.
+public struct CoreWalletAuthSessionProvider: LocalOperatorSessionProvider {
+    private let coordinator: WalletAuthCoordinator?
+
+    public init(coordinator: WalletAuthCoordinator? = nil) {
+        self.coordinator = coordinator
+    }
+
+    public func currentActiveSession() async -> WalletAuthCapability? {
+        guard let coordinator else { return nil }
+        return await coordinator.currentSession
+    }
+}
+
 /// Explicit, request-bound, session-bound, time-bounded local operator consent for a single
-/// non-spending ownership proof (`INT-04UW` W2).
-/// Must match the exact validated challenge, active operator session, trusted origin, wallet/account,
-/// and locally reconstructed canonical signing message.
+/// non-spending ownership proof (`INT-04VW` W2).
 public struct OwnershipProofConsent: Sendable, Equatable {
     public let sessionId: UUID
     public let pairingId: String
@@ -49,8 +69,6 @@ public struct OwnershipProofConsent: Sendable, Equatable {
 }
 
 /// Narrow local operator authorization contract for non-spending ownership proofs.
-/// Production `WalletOwnershipProofService.init(...)` ALWAYS binds `SystemDeviceOwnerProofAuthorizer`
-/// and the real wall clock; no `nil` or externally supplied permissive callback is accepted in production.
 public protocol WalletOwnershipProofAuthorizer: Sendable {
     func authorizeOwnershipProof(consent: OwnershipProofConsent) async throws -> Bool
 }
@@ -101,26 +119,30 @@ public struct WalletOwnershipProofArtifact: Sendable, Equatable {
 }
 
 /// Fail-closed non-spending ownership proof generator using the pinned local Bitcoin Knots daemon.
-/// Never exports private keys, never exposes arbitrary-digest signing, never invokes broadcast/spend RPCs,
-/// and enforces strict challenge validation, active operator session & request-bound consent,
-/// real local operator authorization, post-prompt fresh clock + concurrent revocation re-checks,
-/// atomic replay prevention, wallet ownership, regtest chain/instance anchor, P2WPKH checks,
-/// and fail-closed cancellation-independent wallet relock.
+///
+/// In-flight serialization note: admission & atomic replay reservation are serialized against
+/// `WalletLinkPairingStore`'s internal lock and re-verified after awaited OS consent AND after awaited
+/// `walletPassphrase` unlock immediately before `signmessage` dispatch; once the `signmessage` HTTP RPC
+/// is in flight on the wire, local revocation cannot preempt an already-dispatched RPC, so callers must
+/// still apply terminal-state monotonicity before submitting any resulting proof to Exchange.
 public final class WalletOwnershipProofService: @unchecked Sendable {
     private let rpcClient: BitcoinRPCClient
     private let expectedNetwork: BTCB2Network
     private let expectedGenesisHash: String
     private let checkpoint: WalletLinkChainCheckpoint
     private let authorizer: any WalletOwnershipProofAuthorizer
+    private let sessionProvider: any LocalOperatorSessionProvider
     private let clock: @Sendable () -> Int64
     /// Frozen unratified posture (`proof_profile_ratified = false`, `trading_enabled = false`).
     public let proofProfileRatified: Bool = false
 
-    /// Production initializer: always enforces `SystemDeviceOwnerProofAuthorizer`, real wall clock,
+    /// Production initializer: ALWAYS binds `SystemDeviceOwnerProofAuthorizer`,
+    /// `CoreWalletAuthSessionProvider` (`WalletAuthCoordinator.shared`), real wall clock,
     /// and frozen unratified status (`proofProfileRatified = false`).
     public convenience init(
         rpcClient: BitcoinRPCClient,
         checkpoint: WalletLinkChainCheckpoint,
+        sessionProvider: any LocalOperatorSessionProvider = CoreWalletAuthSessionProvider(),
         expectedNetwork: BTCB2Network = .regtest,
         expectedGenesisHash: String = WalletLinkConstants.canonicalRegtestGenesisHash
     ) {
@@ -130,17 +152,19 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             expectedNetwork: expectedNetwork,
             expectedGenesisHash: expectedGenesisHash,
             authorizer: SystemDeviceOwnerProofAuthorizer(),
+            sessionProvider: sessionProvider,
             clock: { Int64(Date().timeIntervalSince1970 * 1000.0) }
         )
     }
 
-    /// Internal test-only initializer for deterministic DI/mock authorization & clock-skew tests (`@testable import`).
+    /// Internal test-only initializer for deterministic DI/mock authorization, session & clock tests (`@testable import`).
     internal init(
         rpcClient: BitcoinRPCClient,
         checkpoint: WalletLinkChainCheckpoint,
         expectedNetwork: BTCB2Network = .regtest,
         expectedGenesisHash: String = WalletLinkConstants.canonicalRegtestGenesisHash,
         authorizer: any WalletOwnershipProofAuthorizer,
+        sessionProvider: any LocalOperatorSessionProvider,
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) }
     ) {
         self.rpcClient = rpcClient
@@ -148,12 +172,10 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         self.expectedNetwork = expectedNetwork
         self.expectedGenesisHash = expectedGenesisHash.lowercased()
         self.authorizer = authorizer
+        self.sessionProvider = sessionProvider
         self.clock = clock
     }
 
-    /// Fail-closed check verifying the connected local Knots node matches the exact expected
-    /// BTCB2 regtest chain, genesis hash, AND positive-height fixture checkpoint block hash
-    /// (`checkpoint.checkpointHeight > 0`, `getblockhash(height) == checkpoint.chainInstanceId`).
     public func verifyNodeChainAndInstanceAnchor() async throws {
         guard checkpoint.checkpointHeight > 0 else {
             throw WalletLinkError.invalidChallengeField("checkpoint_height must be > 0")
@@ -189,16 +211,9 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         }
     }
 
-    /// Validates active session, strict pairing state (`.browserApproved` or `.proofPending` ONLY),
-    /// challenge, request-bound consent, and real local operator authorization, then RE-VALIDATES
-    /// fresh wall-clock expiry, active session, and current pairing state AFTER the awaited prompt
-    /// and IMMEDIATELY BEFORE atomic replay consumption, wallet unlock, private `signmessage`, and
-    /// fail-closed cancellation-independent `walletLock`.
     public func generateNonSpendingOwnershipProof(
         challenge: WalletLinkChallenge,
         consent: OwnershipProofConsent,
-        activeSessionId: UUID,
-        activeSessionExpiresAtMs: Int64,
         serverSigningMessage: String? = nil,
         expectedOrigin: String,
         expectedPairingId: String,
@@ -210,8 +225,8 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
     ) async throws -> WalletOwnershipProofArtifact {
         let prePromptNowMs = clock()
 
-        // 1. Pre-prompt active session & strict pairing state check (ONLY .browserApproved or .proofPending)
-        try validateActiveSession(sessionId: activeSessionId, consent: consent, sessionExpiresAtMs: activeSessionExpiresAtMs, nowMs: prePromptNowMs)
+        // 1. Authoritative local operator session + strict pairing eligibility check
+        try await validateAuthoritativeSession(consent: consent, ownerUsername: ownerUsername, nowMs: prePromptNowMs)
         let record = try loadEligiblePairingRecord(
             pairingStore: pairingStore,
             pairingId: expectedPairingId,
@@ -220,7 +235,7 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             nowMs: prePromptNowMs
         )
 
-        // 2. Strict challenge validation (protocol, operation, purpose, scope, origin, chain, checkpoint instance, wallet_address, expiry)
+        // 2. Strict challenge validation
         try challenge.validate(
             expectedOrigin: expectedOrigin,
             expectedPairingId: expectedPairingId,
@@ -232,7 +247,7 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             nowMs: prePromptNowMs
         )
 
-        // 3. Reconstruct exact RFC 8785 canonical message locally and reject any mismatched server signing_message
+        // 3. Reconstruct exact RFC 8785 canonical message locally
         let canonical = try WalletLinkCanonicalJSON.canonicalJSONString(for: challenge)
         let message = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(serverSigningMessage, against: challenge)
 
@@ -240,7 +255,6 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         try validateRequestBoundConsent(
             consent,
             challenge: challenge,
-            activeSessionId: activeSessionId,
             expectedOrigin: expectedOrigin,
             expectedPairingId: expectedPairingId,
             ownerUsername: ownerUsername,
@@ -249,7 +263,7 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             nowMs: prePromptNowMs
         )
 
-        // 5. Mandatory real local operator authorization (NO nil / permissive bypass)
+        // 5. Mandatory real local operator OS authorization (NO nil / permissive bypass)
         let authorized: Bool
         do {
             authorized = try await authorizer.authorizeOwnershipProof(consent: consent)
@@ -260,20 +274,13 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             throw WalletLinkError.unauthenticated("Active local operator authorization denied ownership proof request '\(challenge.requestId)'.")
         }
 
-        // 6. POST-PROMPT FRESH-CLOCK & CONCURRENT-STATE RE-VALIDATION (catches expiry or revoke during prompt!)
+        // 6. POST-PROMPT FRESH-CLOCK, SESSION, REVOCATION & ATOMIC REPLAY RESERVATION
+        try Task.checkCancellation()
         let postPromptNowMs = clock()
-        try validateActiveSession(sessionId: activeSessionId, consent: consent, sessionExpiresAtMs: activeSessionExpiresAtMs, nowMs: postPromptNowMs)
-        _ = try loadEligiblePairingRecord(
-            pairingStore: pairingStore,
-            pairingId: expectedPairingId,
-            ownerUsername: ownerUsername,
-            walletName: walletName,
-            nowMs: postPromptNowMs
-        )
+        try await validateAuthoritativeSession(consent: consent, ownerUsername: ownerUsername, nowMs: postPromptNowMs)
         try validateRequestBoundConsent(
             consent,
             challenge: challenge,
-            activeSessionId: activeSessionId,
             expectedOrigin: expectedOrigin,
             expectedPairingId: expectedPairingId,
             ownerUsername: ownerUsername,
@@ -284,21 +291,22 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         guard postPromptNowMs < challenge.expiresAtMs else {
             throw WalletLinkError.challengeExpired
         }
-
-        // 7. Atomically consume challenge replay token IMMEDIATELY BEFORE any node RPC/unlock/sign
-        let fresh = try pairingStore.consumeChallengeIfFresh(
+        try pairingStore.reserveEligibleChallengeAtomically(
             pairingId: challenge.pairingId,
+            ownerUsername: ownerUsername,
+            walletName: walletName,
+            expectedOrigin: expectedOrigin,
+            expectedAddress: challenge.walletAddress,
+            expectedChainInstanceId: checkpoint.chainInstanceId,
             requestId: challenge.requestId,
-            nonce: challenge.nonce
+            nonce: challenge.nonce,
+            nowMs: postPromptNowMs
         )
-        guard fresh else {
-            throw WalletLinkError.replayedRequest(challenge.requestId)
-        }
 
-        // 8. Fail-closed chain, genesis, and positive-height checkpoint anchor verification
+        // 7. Fail-closed chain, genesis, and positive-height checkpoint anchor verification
         try await verifyNodeChainAndInstanceAnchor()
 
-        // 9. Verify address belongs to this wallet and is native SegWit v0 (P2WPKH)
+        // 8. Verify address belongs to this wallet and is native SegWit v0 (P2WPKH)
         let addrInfo = try await rpcClient.getWalletLinkAddressInfo(address: challenge.walletAddress, walletName: walletName)
         guard addrInfo.ismine else {
             throw WalletLinkError.walletMismatch("Address '\(challenge.walletAddress)' is not owned by wallet '\(walletName)'.")
@@ -307,34 +315,35 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
             throw WalletLinkError.proofUnsupported("Only native SegWit v0 P2WPKH addresses are supported for BIP-322 simple ownership proof.")
         }
 
-        // 10. Final fresh-clock + revocation check immediately before walletPassphrase unlock
-        let preUnlockNowMs = clock()
-        guard preUnlockNowMs < consent.expiresAtMs && preUnlockNowMs < challenge.expiresAtMs && preUnlockNowMs < activeSessionExpiresAtMs else {
-            throw WalletLinkError.challengeExpired
-        }
-        _ = try loadEligiblePairingRecord(
-            pairingStore: pairingStore,
-            pairingId: expectedPairingId,
-            ownerUsername: ownerUsername,
-            walletName: walletName,
-            nowMs: preUnlockNowMs
-        )
-
-        // 11. Briefly unlock local encrypted descriptor wallet, sign via private helper, and FAIL CLOSED if relock fails
-        try await rpcClient.walletPassphrase(passphrase: walletPassphrase, timeout: 15, walletName: walletName)
+        // 9. Unlock wallet -> RE-CHECK actual session, revocation, expiry & cancellation AFTER awaited unlock
+        // immediately before `signmessage` dispatch -> RELOCK ON ALL UNLOCK OUTCOMES (including uncertain unlock error!)
         var proofBase64: String = ""
-        var signError: Error?
+        var operationError: Error?
         do {
+            try await rpcClient.walletPassphrase(passphrase: walletPassphrase, timeout: 15, walletName: walletName)
+            try Task.checkCancellation()
+            let preSignNowMs = clock()
+            try await validateAuthoritativeSession(consent: consent, ownerUsername: ownerUsername, nowMs: preSignNowMs)
+            _ = try loadEligiblePairingRecord(
+                pairingStore: pairingStore,
+                pairingId: expectedPairingId,
+                ownerUsername: ownerUsername,
+                walletName: walletName,
+                nowMs: preSignNowMs
+            )
+            guard preSignNowMs < consent.expiresAtMs && preSignNowMs < challenge.expiresAtMs else {
+                throw WalletLinkError.challengeExpired
+            }
             proofBase64 = try await signValidatedOwnershipProofMessage(
                 address: challenge.walletAddress,
                 validatedDomainMessage: message,
                 walletName: walletName
             )
         } catch {
-            signError = error
+            operationError = error
         }
 
-        // Cancellation-independent wallet relock cleanup — explicit error capture (NEVER swallow relock failure!)
+        // Cancellation-independent wallet relock on ALL unlock outcomes (including uncertain walletPassphrase error)
         let relockError: Error? = await Task.detached { [rpcClient, walletName] () -> Error? in
             do {
                 try await rpcClient.walletLock(walletName: walletName)
@@ -347,11 +356,11 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         if let relockError {
             throw WalletLinkError.walletRelockFailed(relockError.localizedDescription)
         }
-        if let signError {
-            throw signError
+        if let operationError {
+            throw operationError
         }
 
-        // 12. Validate canonical padded base64 two-item BIP-322 witness and self-verify via pinned Knots node
+        // 10. Validate canonical padded base64 two-item BIP-322 witness and self-verify via pinned Knots node
         _ = try WalletLinkCanonicalJSON.validateBIP322SimpleP2WPKHWitnessBase64(proofBase64)
         let verified = try await rpcClient.verifyMessage(
             address: challenge.walletAddress,
@@ -377,15 +386,21 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
 
     // MARK: - Private Fail-Closed Helpers
 
-    private func validateActiveSession(
-        sessionId: UUID,
+    private func validateAuthoritativeSession(
         consent: OwnershipProofConsent,
-        sessionExpiresAtMs: Int64,
+        ownerUsername: String,
         nowMs: Int64
-    ) throws {
-        guard consent.sessionId == sessionId else {
+    ) async throws {
+        guard let session = await sessionProvider.currentActiveSession() else {
+            throw WalletLinkError.unauthenticated("No active authoritative local operator session.")
+        }
+        guard session.id == consent.sessionId else {
             throw WalletLinkError.unauthenticated("Ownership proof consent session does not match active local operator session.")
         }
+        guard session.username.lowercased() == ownerUsername.lowercased() else {
+            throw WalletLinkError.unauthenticated("Active local operator session username does not match pairing owner.")
+        }
+        let sessionExpiresAtMs = Int64(session.expiresAt.timeIntervalSince1970 * 1000.0)
         guard nowMs < sessionExpiresAtMs else {
             throw WalletLinkError.unauthenticated("Active local operator session has expired.")
         }
@@ -421,7 +436,6 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
     private func validateRequestBoundConsent(
         _ consent: OwnershipProofConsent,
         challenge: WalletLinkChallenge,
-        activeSessionId: UUID,
         expectedOrigin: String,
         expectedPairingId: String,
         ownerUsername: String,
@@ -432,8 +446,7 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         guard consent.operatorConfirmedNonSpending else {
             throw WalletLinkError.unauthenticated("Operator must explicitly confirm non-spending ownership proof consent.")
         }
-        guard consent.sessionId == activeSessionId,
-              consent.pairingId == expectedPairingId,
+        guard consent.pairingId == expectedPairingId,
               consent.pairingId == challenge.pairingId,
               consent.requestId == challenge.requestId,
               consent.nonce == challenge.nonce,
@@ -452,8 +465,6 @@ public final class WalletOwnershipProofService: @unchecked Sendable {
         }
     }
 
-    /// Strictly private low-level RPC call reachable ONLY after session, state, challenge, consent,
-    /// authorization, post-prompt re-check, replay, chain, and address checks all pass.
     private func signValidatedOwnershipProofMessage(
         address: String,
         validatedDomainMessage: String,

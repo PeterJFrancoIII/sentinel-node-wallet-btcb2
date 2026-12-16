@@ -186,6 +186,58 @@ public final class WalletLinkPairingStore: @unchecked Sendable {
         return rec
     }
 
+    /// Owner- and wallet-scoped protected credential lookup (never exposes another operator's credential).
+    public func deviceCredential(forPairingId pairingId: String, ownerUsername: String, walletName: String) throws -> String? {
+        _ = try record(pairingId: pairingId, ownerUsername: ownerUsername, walletName: walletName)
+        return try credentialVault.loadCredential(forPairingId: pairingId)
+    }
+
+    /// Applies an authenticated Exchange status update with strict terminal-state monotonicity:
+    /// refuses delayed status resurrection once a local record is `.revoked`, `.expired`, or `.denied`.
+    @discardableResult
+    public func applyAuthenticatedStatusUpdate(
+        pairingId: String,
+        ownerUsername: String,
+        walletName: String,
+        newState: WalletLinkState,
+        verificationStatus: WalletLinkVerificationStatus,
+        accountRef: String?,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) throws -> WalletLinkPairingRecord {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = state.records.firstIndex(where: { $0.pairingId == pairingId }) else {
+            throw WalletLinkError.pairingNotFound(pairingId)
+        }
+        let existing = state.records[idx]
+        guard existing.ownerUsername == ownerUsername.lowercased() && existing.walletName == walletName else {
+            throw WalletLinkError.walletMismatch("Pairing '\(pairingId)' does not belong to operator '\(ownerUsername)' / wallet '\(walletName)'.")
+        }
+        // Reject delayed status resurrection of terminal local states
+        if existing.state == .revoked || existing.state == .expired || existing.state == .denied {
+            if newState != existing.state {
+                throw WalletLinkError.staleAuthorityRejected(
+                    "Refusing delayed status resurrection from terminal local state '\(existing.state.rawValue)' to '\(newState.rawValue)'."
+                )
+            }
+            return existing
+        }
+        if let existingAccount = existing.accountRef, let incomingAccount = accountRef,
+           !existingAccount.isEmpty, existingAccount != incomingAccount {
+            throw WalletLinkError.accountMismatch(expected: existingAccount, actual: incomingAccount)
+        }
+        var updated = existing
+        updated.state = newState
+        updated.verificationStatus = verificationStatus
+        if updated.accountRef == nil, let incomingAccount = accountRef, !incomingAccount.isEmpty {
+            updated.accountRef = incomingAccount
+        }
+        updated.updatedAtMs = nowMs
+        state.records[idx] = updated
+        try persistLocked()
+        return updated
+    }
+
     /// Checks and records challenge replay consumption atomically.
     /// Returns `true` if fresh and newly consumed; `false` if already consumed.
     public func consumeChallengeIfFresh(pairingId: String, requestId: String, nonce: String) throws -> Bool {
@@ -198,6 +250,57 @@ public final class WalletLinkPairingStore: @unchecked Sendable {
         state.consumedChallengeKeys.insert(key)
         try persistLocked()
         return true
+    }
+
+    /// Atomically verifies current record eligibility (`.browserApproved`/`.proofPending`, non-expired,
+    /// matching immutable owner/wallet/origin/address/chainInstance) AND reserves the replay key under one lock.
+    public func reserveEligibleChallengeAtomically(
+        pairingId: String,
+        ownerUsername: String,
+        walletName: String,
+        expectedOrigin: String,
+        expectedAddress: String,
+        expectedChainInstanceId: String,
+        requestId: String,
+        nonce: String,
+        nowMs: Int64
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rec = state.records.first(where: { $0.pairingId == pairingId }) else {
+            throw WalletLinkError.pairingNotFound(pairingId)
+        }
+        guard rec.ownerUsername == ownerUsername.lowercased() && rec.walletName == walletName else {
+            throw WalletLinkError.walletMismatch("Pairing '\(pairingId)' does not belong to operator '\(ownerUsername)' / wallet '\(walletName)'.")
+        }
+        guard rec.exchangeOrigin == expectedOrigin else {
+            throw WalletLinkError.untrustedOrigin(expectedOrigin)
+        }
+        guard rec.address == expectedAddress else {
+            throw WalletLinkError.addressMismatch(expected: rec.address, actual: expectedAddress)
+        }
+        guard rec.chainInstanceId == expectedChainInstanceId else {
+            throw WalletLinkError.chainInstanceMismatch(expected: rec.chainInstanceId, actual: expectedChainInstanceId)
+        }
+        guard nowMs < rec.expiresAtMs else {
+            throw WalletLinkError.challengeExpired
+        }
+        switch rec.state {
+        case .browserApproved, .proofPending:
+            break
+        case .revoked:
+            throw WalletLinkError.pairingRevoked(pairingId)
+        case .expired:
+            throw WalletLinkError.challengeExpired
+        case .denied, .pending, .verified:
+            throw WalletLinkError.staleAuthorityRejected("Pairing '\(pairingId)' state '\(rec.state.rawValue)' is ineligible for proof signing.")
+        }
+        let key = "\(pairingId)|\(requestId)|\(nonce)"
+        guard !state.consumedChallengeKeys.contains(key) else {
+            throw WalletLinkError.replayedRequest(requestId)
+        }
+        state.consumedChallengeKeys.insert(key)
+        try persistLocked()
     }
 
     /// Unilaterally revokes a pairing locally, deleting the device credential while preserving
