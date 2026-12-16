@@ -141,4 +141,44 @@ public enum Bech32: Sendable {
 
         return true
     }
+
+    /// Validates a native SegWit v0 address (P2WPKH 20B or P2WSH 32B) for an explicit expected HRP
+    /// (e.g. `"bcrt"` for regtest or `"bc"` for mainnet) with full BIP-173 polymod checksum,
+    /// mixed-case rejection, 5-to-8-bit conversion, witness version 0, and exact program length checks.
+    public static func validateSegWitV0Address(_ address: String, expectedHRP: String) -> Bool {
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLower = clean == clean.lowercased()
+        let isUpper = clean == clean.uppercased()
+        guard isLower || isUpper else { return false }
+
+        let lower = clean.lowercased()
+        let hrp = expectedHRP.lowercased()
+        let prefix = hrp + "1"
+        guard lower.hasPrefix(prefix), lower.count >= prefix.count + 8, lower.count <= 90 else {
+            return false
+        }
+
+        let dataChars = Array(lower.dropFirst(prefix.count))
+        guard dataChars.count >= 6 else { return false }
+
+        var data5Bit: [UInt8] = []
+        data5Bit.reserveCapacity(dataChars.count)
+        for c in dataChars {
+            guard let idx = charset.firstIndex(of: c) else { return false }
+            data5Bit.append(UInt8(idx))
+        }
+
+        guard verifyChecksum(hrp: hrp, data: data5Bit) == .bech32 else {
+            return false
+        }
+        let payload5Bit = Array(data5Bit.dropLast(6))
+        guard let witnessVersion = payload5Bit.first, witnessVersion == 0 else {
+            return false
+        }
+        let program5Bit = Array(payload5Bit.dropFirst())
+        guard let program = convertBits(data: program5Bit, fromBits: 5, toBits: 8, pad: false) else {
+            return false
+        }
+        return program.count == 20 || program.count == 32
+    }
 }

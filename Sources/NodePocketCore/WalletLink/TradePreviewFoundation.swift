@@ -471,8 +471,9 @@ public struct CanonicalIntentProjectionV1: Codable, Sendable, Equatable {
         guard !deadlineOverflow, btcb2ExpectedDeadlineUnixS >= minBtcb2Deadline else {
             throw TradePreviewError.economicPolicyViolation("BTCB2 deadline must exceed BTC deadline by >= \(TradePreviewConstants.minCrossChainDeadlineMarginSecs)s")
         }
-        guard btcRefundLocktimeBlocks > 0, btcb2RefundLocktimeBlocks > btcRefundLocktimeBlocks else {
-            throw TradePreviewError.economicPolicyViolation("btcb2_refund_locktime_blocks must be > btc_refund_locktime_blocks > 0")
+        guard btcb2RefundLocktimeBlocks >= 1, btcb2RefundLocktimeBlocks < 500_000_000,
+              btcRefundLocktimeBlocks >= 1, btcRefundLocktimeBlocks < 500_000_000 else {
+            throw TradePreviewError.economicPolicyViolation("Refund block locktimes must each be in 1..<500_000_000 (cross-chain absolute heights are not directly comparable)")
         }
 
         // Cryptographic field shapes
@@ -520,8 +521,7 @@ public struct CanonicalIntentProjectionV1: Codable, Sendable, Equatable {
     }
 
     private static func isRegtestSegwitV0Address(_ s: String) -> Bool {
-        guard s.hasPrefix("bcrt1q"), s.utf8.count >= 42, s.utf8.count <= 64 else { return false }
-        return s.utf8.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+        Bech32.validateSegWitV0Address(s, expectedHRP: "bcrt")
     }
 }
 

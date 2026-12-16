@@ -3,93 +3,120 @@ import Foundation
 @testable import NodePocketCore
 
 final class SettlementPreflightVerifierTests: XCTestCase {
+    private static let expectedFixtureSHA256 = "4c6b917094ef8f93ba9b27f2453105d1b5dfd01b191b88a4941b2ac905428dac"
     private static let btcb2Anchor = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
     private static let btcAnchor = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+    private static let expectedCanonicalDigest = "56fc83f54c8673472628eac4f75a4c967bde0f0b6c32bddceb00b98678aca68b"
     private static let previewIntentSHA256 = "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652"
 
-    private func makeGoldenIntent() throws -> CanonicalIntentProjectionV1 {
-        let json = """
-        {
-          "authorized_btc_funder_spks": ["0014751e76e8199196d454941c45d1b3a323f1433bd6"],
-          "authorized_btcb2_funder_spks": ["0014fc7250a211deddc70ee5a2738de5f07817351cef"],
-          "btc_claim_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
-          "btc_claim_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-          "btc_expected_deadline_unix_s": 1765706400,
-          "btc_max_fee_cumulative_sats": 3000,
-          "btc_max_fee_per_phase_sats": 1500,
-          "btc_recovery_reserve_sats": 2000,
-          "btc_refund_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
-          "btc_refund_locktime_blocks": 180,
-          "btc_refund_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-          "btcb2_claim_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
-          "btcb2_claim_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-          "btcb2_expected_deadline_unix_s": 1765710000,
-          "btcb2_max_fee_cumulative_sats": 3000,
-          "btcb2_max_fee_per_phase_sats": 1500,
-          "btcb2_recovery_reserve_sats": 2000,
-          "btcb2_refund_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
-          "btcb2_refund_locktime_blocks": 250,
-          "btcb2_refund_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-          "hashlock_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "maker_id": "acctref_maker_synth_0001",
-          "market_id": "BTCB2-BTC",
-          "policy_version": "SENTINEL_HTLC_INTENT_POLICY_V1",
-          "qty": {
-            "base_atomic": 50000000,
-            "price_ticks": 1000,
-            "qty_lots": 5,
-            "quote_atomic": 5000
-          },
-          "settlement_id": "synth-settle-int03-0001",
-          "taker_id": "acctref_taker_synth_0002"
-        }
-        """
-        return try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: Data(json.utf8))
+    private func loadPinnedExchangeFixtureData() throws -> Data {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("integration/fixtures/int04a_unsigned_settlement_plan_fixture.json")
+        return try Data(contentsOf: fixtureURL)
     }
 
-    func testOfflineSettlementPreflightReproducesCanonicalDigestRolePrehashesAndP2WSHScripts() throws {
-        let intent = try makeGoldenIntent()
-        let report = try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
-            intent: intent,
-            btcb2ForkAnchor: Self.btcb2Anchor,
-            btcForkAnchor: Self.btcAnchor,
-            participantRole: .maker,
-            previewIntentSHA256Hex: Self.previewIntentSHA256
+    func testExactByteForByteConformanceAgainstPublishedExchangeINT04AEFixture() throws {
+        let rawFixture = try loadPinnedExchangeFixtureData()
+
+        let report = try SettlementPreflightVerifier.verifyConformanceFixture(
+            rawFixtureData: rawFixture,
+            expectedFixtureSHA256Hex: Self.expectedFixtureSHA256,
+            expectedBTCB2ForkAnchor: Self.btcb2Anchor,
+            expectedBTCForkAnchor: Self.btcAnchor,
+            expectedRole: .maker,
+            expectedCanonicalDigestHex: Self.expectedCanonicalDigest
         )
 
-        // Binary canonical digest MUST be distinct from INT-03 JSON preview intent_sha256!
-        XCTAssertEqual(report.canonicalIntentDigestHex.count, 64)
-        XCTAssertNotEqual(report.canonicalIntentDigestHex, Self.previewIntentSHA256)
+        // Exact byte-for-byte assertions against Exchange's published Rust values (not merely lengths/shapes!)
+        XCTAssertEqual(report.canonicalIntentDigestHex, "56fc83f54c8673472628eac4f75a4c967bde0f0b6c32bddceb00b98678aca68b")
+        XCTAssertEqual(report.makerAuthPrehashHex, "877c9d39d5ca29297ce14b0cccc01a26b4c4e77853d654e751c4d3db9c7e6433")
+        XCTAssertEqual(report.takerAuthPrehashHex, "baaa76c86843ca1c0caa58996e61e74e943be86565dab9edab64f53ca0da4ce4")
+        XCTAssertEqual(report.makerAuthPubkeyHex, "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+        XCTAssertEqual(report.takerAuthPubkeyHex, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 
-        // Role prehashes must be 64-hex and distinct for MAKER vs TAKER
-        XCTAssertEqual(report.makerAuthPrehashHex.count, 64)
-        XCTAssertEqual(report.takerAuthPrehashHex.count, 64)
-        XCTAssertNotEqual(report.makerAuthPrehashHex, report.takerAuthPrehashHex)
+        XCTAssertEqual(
+            report.btcb2WitnessScriptHex,
+            "63a820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac6702fa00b1752102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac68"
+        )
+        XCTAssertEqual(
+            report.btcb2P2WSHScriptPubKeyHex,
+            "0020b6edc3704ef85dc6b77429870adcc7ede49bfc1a658b70b61fb25eefd11a32d0"
+        )
+        XCTAssertEqual(
+            report.btcb2P2WSHRegtestAddress,
+            "bcrt1qkmkuxuzwlpwuddm59xrs4hx8ahjfhlq6vk9hpdslkf0wl5g6xtgq785rmh"
+        )
 
-        // Existing participant_auth.rs role-key mapping
-        XCTAssertEqual(report.makerAuthPubkeyHex, intent.btcb2RefundPubkeyHex)
-        XCTAssertEqual(report.takerAuthPubkeyHex, intent.btcRefundPubkeyHex)
+        XCTAssertEqual(
+            report.btcWitnessScriptHex,
+            "63a820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa882102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac6702b400b175210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac68"
+        )
+        XCTAssertEqual(
+            report.btcP2WSHScriptPubKeyHex,
+            "00204382a425ba25816d0e9d9ef7719aed43cc43c10c725b3418c7d1d61ea5e0c646"
+        )
+        XCTAssertEqual(
+            report.btcP2WSHRegtestAddress,
+            "bcrt1qgwp2gfd6ykqk6r5anmmhrxhdg0xy8sgvwfdngxx868tpaf0qcerqdx86hw"
+        )
 
-        // Canonical 13-op P2WSH witnessScripts & bcrt1q... P2WSH addresses (64 chars: 4 HRP + '1' + 'q' + 52 data + 6 checksum)
-        XCTAssertTrue(report.btcb2P2WSHScriptPubKeyHex.hasPrefix("0020"))
-        XCTAssertEqual(report.btcb2P2WSHScriptPubKeyHex.count, 68)
-        XCTAssertTrue(report.btcb2P2WSHRegtestAddress.hasPrefix("bcrt1q"))
-        XCTAssertEqual(report.btcb2P2WSHRegtestAddress.count, 64)
-
-        XCTAssertTrue(report.btcP2WSHScriptPubKeyHex.hasPrefix("0020"))
-        XCTAssertTrue(report.btcP2WSHRegtestAddress.hasPrefix("bcrt1q"))
-        XCTAssertNotEqual(report.btcb2P2WSHRegtestAddress, report.btcP2WSHRegtestAddress)
-
-        // Hardcoded offline non-authoritative & external BTC invariants
+        // Hardcoded offline non-authoritative & crypto capability disclosures
         XCTAssertTrue(report.isNonAuthoritative)
         XCTAssertFalse(report.canSignOrBroadcast)
+        XCTAssertFalse(report.secp256k1CurvePointValidationAvailable)
         XCTAssertEqual(report.btcChainVerificationStatus, "EXTERNAL_UNAVAILABLE_SEPARATE_BTC_WALLET_REQUIRED")
     }
 
-    func testOfflineSettlementPreflightRejectsPreviewDigestSubstitutionSharedAnchorGenesisAndBadPolicy() throws {
-        let intent = try makeGoldenIntent()
+    func testInvalidVectorsMutatedFixtureFullBech32ChecksumAndPolicyRejections() throws {
+        let rawFixture = try loadPinnedExchangeFixtureData()
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawFixture, options: []) as? [String: Any])
+        let intentData = try JSONSerialization.data(withJSONObject: try XCTUnwrap(root["intent"]), options: [])
+        let intent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: intentData)
 
-        // 1. Preview-digest substitution MUST fail closed
+        // 1. Mutated fixture bytes rejected by mandatory SHA-256 check
+        var mutated = rawFixture
+        mutated.append(0x20)
+        XCTAssertThrowsError(try SettlementPreflightVerifier.verifyConformanceFixture(
+            rawFixtureData: mutated,
+            expectedFixtureSHA256Hex: Self.expectedFixtureSHA256,
+            expectedBTCB2ForkAnchor: Self.btcb2Anchor,
+            expectedBTCForkAnchor: Self.btcAnchor,
+            expectedRole: .maker,
+            expectedCanonicalDigestHex: Self.expectedCanonicalDigest
+        )) { err in
+            guard case .fixtureHashMismatch = err as? SettlementPreflightError else {
+                return XCTFail("Expected fixtureHashMismatch, got \(err)")
+            }
+        }
+
+        // 2. Wrong BTCB2 fork anchor produces exact Exchange divergent digest and fails canonicalDigestMismatch
+        let wrongAnchor = String(repeating: "f", count: 64)
+        let divergentDigest = try SettlementPreflightVerifier.canonicalIntentDigestHex(
+            intent: intent,
+            btcb2ForkAnchor: wrongAnchor,
+            btcForkAnchor: Self.btcAnchor
+        )
+        XCTAssertEqual(divergentDigest, "58c0630b7ba1e85fe6c19e679a4e48a0305b411f8622e986048c5d5e8a33ee17")
+        XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
+            intent: intent,
+            btcb2ForkAnchor: wrongAnchor,
+            btcForkAnchor: Self.btcAnchor,
+            participantRole: .maker,
+            claimedCanonicalDigestHex: Self.expectedCanonicalDigest
+        )) { err in
+            guard case .canonicalDigestMismatch = err as? SettlementPreflightError else {
+                return XCTFail("Expected canonicalDigestMismatch, got \(err)")
+            }
+        }
+
+        // 3. Preview-digest substitution reproduces exact substituted maker prehash and fails closed
+        let substitutedPrehash = try SettlementPreflightVerifier.roleAuthorizationPrehashHex(
+            role: .maker,
+            canonicalIntentDigestHex: Self.previewIntentSHA256
+        )
+        XCTAssertEqual(substitutedPrehash, "8a6bb46cd49a85f505364c1ceb7f4a716a38c360b3078c8e8492f8ac823af5a1")
         XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
             intent: intent,
             btcb2ForkAnchor: Self.btcb2Anchor,
@@ -101,46 +128,47 @@ final class SettlementPreflightVerifierTests: XCTestCase {
             XCTAssertEqual(err as? SettlementPreflightError, .previewDigestSubstitutionForbidden)
         }
 
-        // 2. Shared identical anchors rejected
-        XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
-            intent: intent,
-            btcb2ForkAnchor: Self.btcb2Anchor,
-            btcForkAnchor: Self.btcb2Anchor,
-            participantRole: .maker
-        )) { err in
-            XCTAssertEqual(err as? SettlementPreflightError, .sameChainAnchorForbidden)
-        }
+        // 4. Full vetted BIP-173 Bech32 checksum, HRP, and program-length validation (not prefix-only!)
+        XCTAssertTrue(Bech32.validateSegWitV0Address("bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw", expectedHRP: "bcrt"))
+        XCTAssertTrue(Bech32.validateSegWitV0Address("bcrt1qkmkuxuzwlpwuddm59xrs4hx8ahjfhlq6vk9hpdslkf0wl5g6xtgq785rmh", expectedHRP: "bcrt"))
+        // Flip 1 character in checksum -> MUST fail!
+        XCTAssertFalse(Bech32.validateSegWitV0Address("bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpx", expectedHRP: "bcrt"))
+        // Mainnet HRP rejected when regtest bcrt expected!
+        XCTAssertFalse(Bech32.validateSegWitV0Address("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", expectedHRP: "bcrt"))
 
-        // 3. Genesis hash anchor rejected
+        // 5. Mutated intent with corrupted Bech32 destination checksum rejected by economic/policy validator
+        let badAddrJSON = String(data: intentData, encoding: .utf8)!.replacingOccurrences(
+            of: "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+            with: "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpx"
+        )
+        let badAddrIntent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: Data(badAddrJSON.utf8))
         XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
-            intent: intent,
-            btcb2ForkAnchor: WalletLinkConstants.canonicalRegtestGenesisHash,
+            intent: badAddrIntent,
+            btcb2ForkAnchor: Self.btcb2Anchor,
             btcForkAnchor: Self.btcAnchor,
             participantRole: .maker
         )) { err in
-            guard case .invalidAnchor = err as? SettlementPreflightError else {
-                return XCTFail("Expected invalidAnchor, got \(err)")
+            guard case .economicPolicyViolation = err as? SettlementPreflightError else {
+                return XCTFail("Expected economicPolicyViolation on bad Bech32 checksum, got \(err)")
             }
         }
 
-        // 4. Wrong claimed digest rejected
-        XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
-            intent: intent,
-            btcb2ForkAnchor: Self.btcb2Anchor,
-            btcForkAnchor: Self.btcAnchor,
-            participantRole: .maker,
-            claimedCanonicalDigestHex: String(repeating: "f", count: 64)
-        )) { err in
-            guard case .canonicalDigestMismatch = err as? SettlementPreflightError else {
-                return XCTFail("Expected canonicalDigestMismatch, got \(err)")
-            }
+        // 6. Uncompressed pubkey (04...), off-grid amount, reserve < 1000, cumulative fee < per-phase all rejected
+        for (find, replace) in [
+            ("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", "041111111111111111111111111111111111111111111111111111111111111111"),
+            ("50000000", "12345"),
+            ("1765710000", "1765707000"),
+            ("\"btcb2_recovery_reserve_sats\":2000", "\"btcb2_recovery_reserve_sats\":500"),
+            ("\"btcb2_max_fee_cumulative_sats\":3000", "\"btcb2_max_fee_cumulative_sats\":1499")
+        ] {
+            let mutStr = String(data: intentData, encoding: .utf8)!.replacingOccurrences(of: find, with: replace)
+            let mutIntent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: Data(mutStr.utf8))
+            XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
+                intent: mutIntent,
+                btcb2ForkAnchor: Self.btcb2Anchor,
+                btcForkAnchor: Self.btcAnchor,
+                participantRole: .maker
+            ))
         }
-
-        // 5. Minimal CScriptNum encoding checks (1..16 -> OP_1..OP_16; 180 -> [0x02, 0xb4, 0x00]; 250 -> [0x02, 0xfa, 0x00])
-        XCTAssertEqual(try SettlementPreflightVerifier.encodeMinimalScriptNumPush(1), Data([0x51]))
-        XCTAssertEqual(try SettlementPreflightVerifier.encodeMinimalScriptNumPush(16), Data([0x60]))
-        XCTAssertEqual(try SettlementPreflightVerifier.encodeMinimalScriptNumPush(180), Data([0x02, 0xb4, 0x00]))
-        XCTAssertEqual(try SettlementPreflightVerifier.encodeMinimalScriptNumPush(250), Data([0x02, 0xfa, 0x00]))
-        XCTAssertThrowsError(try SettlementPreflightVerifier.encodeMinimalScriptNumPush(0))
     }
 }

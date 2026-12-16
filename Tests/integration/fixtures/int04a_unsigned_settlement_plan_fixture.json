@@ -1,0 +1,175 @@
+{
+  "fixture_id": "int04a-unsigned-settlement-plan-conformance-v1",
+  "contract_ref": "Shared Memory: Session_ChatGPT_SentinelExchangeWalletIntegration_20261215-2053 | MSG:sentinel-integration-int04a-execution-preflight-and-int03j-disposition-20261216-gpt62-24",
+  "handoff_ref": "Shared Memory: Session_ChatGPT_SentinelExchange_20261211-2210 | MSG:sentinel-integration-int04ae-exchange-settlement-preflight-20261216-gpt62-25",
+  "frozen_exchange_baseline_sha": "070c758552ce39e2524ed90076b820003cebb4ff",
+  "scope": "OFFLINE_NONSPENDING_PREFLIGHT_ONLY",
+  "unsigned_only": true,
+  "authoritative": false,
+  "proof_profile_ratified": false,
+  "trading_enabled": false,
+  "contains_secrets_or_private_keys": false,
+  "network": "regtest",
+  "expected_bech32_hrp": "bcrt",
+  "fork_anchors": {
+    "btcb2_fork_anchor_hash": "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b",
+    "btc_fork_anchor_hash": "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39",
+    "anchors_note": "Public synthetic non-genesis regtest anchors for deterministic offline conformance only; does NOT establish BTC consensus qualification."
+  },
+  "intent": {
+    "authorized_btc_funder_spks": [
+      "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+    ],
+    "authorized_btcb2_funder_spks": [
+      "0014fc7250a211deddc70ee5a2738de5f07817351cef"
+    ],
+    "btc_claim_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+    "btc_claim_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "btc_expected_deadline_unix_s": 1765706400,
+    "btc_max_fee_cumulative_sats": 3000,
+    "btc_max_fee_per_phase_sats": 1500,
+    "btc_recovery_reserve_sats": 2000,
+    "btc_refund_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+    "btc_refund_locktime_blocks": 180,
+    "btc_refund_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "btcb2_claim_dest_addr": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+    "btcb2_claim_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "btcb2_expected_deadline_unix_s": 1765710000,
+    "btcb2_max_fee_cumulative_sats": 3000,
+    "btcb2_max_fee_per_phase_sats": 1500,
+    "btcb2_recovery_reserve_sats": 2000,
+    "btcb2_refund_dest_addr": "bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw",
+    "btcb2_refund_locktime_blocks": 250,
+    "btcb2_refund_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "hashlock_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "maker_id": "acctref_maker_synth_0001",
+    "market_id": "BTCB2-BTC",
+    "policy_version": "SENTINEL_HTLC_INTENT_POLICY_V1",
+    "qty": {
+      "base_atomic": 50000000,
+      "price_ticks": 1000,
+      "qty_lots": 5,
+      "quote_atomic": 5000
+    },
+    "settlement_id": "synth-settle-int03-0001",
+    "taker_id": "acctref_taker_synth_0002"
+  },
+  "derived": {
+    "canonical_digest_algorithm": "CanonicalHtlcSwapIntent::canonical_digest_hex_for_hrp (length-prefixed binary SHA-256, domain SENTINEL_CANONICAL_HTLC_SWAP_INTENT_V1)",
+    "canonical_intent_digest_hex": "56fc83f54c8673472628eac4f75a4c967bde0f0b6c32bddceb00b98678aca68b",
+    "preview_intent_json_sha256_hex": "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652",
+    "digest_separation_invariant": "canonical_intent_digest_hex != preview_intent_json_sha256_hex; trade.preview JSON SHA-256 MUST NEVER be substituted for canonical_intent_digest_hex.",
+    "btcb2_leg": {
+      "chain_id": "BTCB2",
+      "funder_role": "maker",
+      "claimant_role": "taker",
+      "refunder_role": "maker",
+      "amount_sats": 50000000,
+      "locktime_blocks": 250,
+      "expected_deadline_unix_s": 1765710000,
+      "witness_script_hex": "63a820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac6702fa00b1752102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac68",
+      "p2wsh_script_pubkey_hex": "0020b6edc3704ef85dc6b77429870adcc7ede49bfc1a658b70b61fb25eefd11a32d0",
+      "p2wsh_address_bcrt": "bcrt1qkmkuxuzwlpwuddm59xrs4hx8ahjfhlq6vk9hpdslkf0wl5g6xtgq785rmh"
+    },
+    "btc_leg": {
+      "chain_id": "BTC",
+      "funder_role": "taker",
+      "claimant_role": "maker",
+      "refunder_role": "taker",
+      "amount_sats": 5000,
+      "locktime_blocks": 180,
+      "expected_deadline_unix_s": 1765706400,
+      "witness_script_hex": "63a820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa882102c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5ac6702b400b175210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac68",
+      "p2wsh_script_pubkey_hex": "00204382a425ba25816d0e9d9ef7719aed43cc43c10c725b3418c7d1d61ea5e0c646",
+      "p2wsh_address_bcrt": "bcrt1qgwp2gfd6ykqk6r5anmmhrxhdg0xy8sgvwfdngxx868tpaf0qcerqdx86hw",
+      "external_wallet_disclosure": "BTC leg requires an independent supported BTC wallet; Knots Wallet controls BTCB2 only and BTC verification is external/unavailable unless independently evidenced."
+    },
+    "role_authorization_prehashes": {
+      "algorithm": "tag=SHA256(\"SENTINEL_HTLC_INTENT_AUTH_V1\"); prehash=SHA256(tag || tag || role_utf8 || 0x00 || canonical_intent_digest_hex_utf8)",
+      "maker_role": "MAKER",
+      "maker_verifying_pubkey_field": "btcb2_refund_pubkey_hex",
+      "maker_verifying_pubkey_hex": "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "maker_prehash_hex": "877c9d39d5ca29297ce14b0cccc01a26b4c4e77853d654e751c4d3db9c7e6433",
+      "taker_role": "TAKER",
+      "taker_verifying_pubkey_field": "btc_refund_pubkey_hex",
+      "taker_verifying_pubkey_hex": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "taker_prehash_hex": "baaa76c86843ca1c0caa58996e61e74e943be86565dab9edab64f53ca0da4ce4",
+      "signatures_included": false
+    }
+  },
+  "key_ownership_boundary": {
+    "maker": {
+      "btcb2_wallet_controls": [
+        "btcb2_refund_pubkey_hex",
+        "btcb2_refund_dest_addr",
+        "authorized_btcb2_funder_spks"
+      ],
+      "independent_btc_wallet_controls": [
+        "btc_claim_pubkey_hex",
+        "btc_claim_dest_addr"
+      ],
+      "knots_wallet_authoritative_scope": "BTCB2_ONLY"
+    },
+    "taker": {
+      "btcb2_wallet_controls": [
+        "btcb2_claim_pubkey_hex",
+        "btcb2_claim_dest_addr"
+      ],
+      "independent_btc_wallet_controls": [
+        "btc_refund_pubkey_hex",
+        "btc_refund_dest_addr",
+        "authorized_btc_funder_spks"
+      ],
+      "knots_wallet_authoritative_scope": "BTCB2_ONLY",
+      "cross_chain_note": "Existing participant_auth.rs verifies TAKER against btc_refund_pubkey_hex (an independent BTC-leg key); Knots Wallet MUST NOT assume a BTCB2 key proves BTC ownership."
+    }
+  },
+  "invalid_vectors": {
+    "wrong_role_swap": {
+      "description": "Swapping MAKER and TAKER prehashes MUST fail closed",
+      "maker_prehash_hex": "877c9d39d5ca29297ce14b0cccc01a26b4c4e77853d654e751c4d3db9c7e6433",
+      "taker_prehash_hex": "baaa76c86843ca1c0caa58996e61e74e943be86565dab9edab64f53ca0da4ce4"
+    },
+    "wrong_btcb2_fork_anchor": {
+      "mutated_btcb2_fork_anchor_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "divergent_canonical_digest_hex": "58c0630b7ba1e85fe6c19e679a4e48a0305b411f8622e986048c5d5e8a33ee17",
+      "expected_error": "CANONICAL_DIGEST_MISMATCH"
+    },
+    "wrong_amount_off_grid": {
+      "mutated_field": "qty.base_atomic",
+      "mutated_value": 12345,
+      "expected_error": "InvalidGrid"
+    },
+    "wrong_deadline_margin": {
+      "mutated_field": "btcb2_expected_deadline_unix_s",
+      "mutated_value": 1765707000,
+      "expected_error": "InvalidDeadlineSemantics"
+    },
+    "wrong_pubkey_uncompressed": {
+      "mutated_field": "btcb2_refund_pubkey_hex",
+      "mutated_value": "041111111111111111111111111111111111111111111111111111111111111111",
+      "expected_error": "InvalidPubkey"
+    },
+    "wrong_destination_mainnet_hrp": {
+      "mutated_field": "btcb2_refund_dest_addr",
+      "mutated_value": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+      "expected_error": "InvalidAddress"
+    },
+    "wrong_recovery_reserve_below_min": {
+      "mutated_field": "btcb2_recovery_reserve_sats",
+      "mutated_value": 500,
+      "expected_error": "InsufficientDustOrReserve"
+    },
+    "wrong_cumulative_fee_below_per_phase": {
+      "mutated_field": "btcb2_max_fee_cumulative_sats",
+      "mutated_value": 1499,
+      "expected_error": "InsufficientDustOrReserve"
+    },
+    "preview_digest_substitution": {
+      "description": "Substituting trade.preview RFC 8785 JSON SHA-256 instead of canonical binary settlement digest into MAKER prehash MUST fail closed",
+      "preview_intent_json_sha256_hex": "1f24eefb1efc83d4693b0a192b1b1efbda09db22bedb12be1964ee3a2d613652",
+      "substituted_maker_prehash_hex": "8a6bb46cd49a85f505364c1ceb7f4a716a38c360b3078c8e8492f8ac823af5a1",
+      "expected_error": "PREVIEW_DIGEST_SUBSTITUTION_FORBIDDEN"
+    }
+  }
+}
