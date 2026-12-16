@@ -759,4 +759,462 @@ final class OptInHostCoordinatorTests: XCTestCase {
         let activeSession = await comp.sessionProvider.currentActiveSession()
         XCTAssertNil(activeSession, "Unauthenticated real WalletAuthCoordinator must return nil session fail-closed")
     }
+
+    // MARK: - INT-04ZW W1: Same H5 UI Controller Action Flow (start -> status -> display -> confirm -> proof; cancel/mismatch/logout -> zero proof)
+
+    @MainActor
+    func testH5DisposableHostControllerEndToEndUIActionFlowAndInvalidations() async throws {
+        let btcb2Hash = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
+        let btcHash = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+        let origin = "https://localhost:18443"
+        let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+        let nowMs: Int64 = 1_760_000_000_000
+        let expiresAtMs: Int64 = nowMs + 120_000
+
+        let ch1 = WalletLinkChallenge(
+            protocolId: WalletLinkConstants.protocolId, operation: WalletLinkConstants.operationAddressProve,
+            pairingId: "pair_int03_synth_0001", requestId: "req_ui_001", origin: origin,
+            accountRef: "acctref_maker_synth_0001", chainId: WalletLinkConstants.supportedChainId,
+            network: WalletLinkConstants.supportedNetwork, chainInstanceId: btcb2Hash,
+            walletAddress: addr, nonce: "nonce_ui_001", expiresAtMs: expiresAtMs
+        )
+        let ch2 = WalletLinkChallenge(
+            protocolId: WalletLinkConstants.protocolId, operation: WalletLinkConstants.operationAddressProve,
+            pairingId: "pair_int03_synth_0001", requestId: "req_ui_002", origin: origin,
+            accountRef: "acctref_maker_synth_0001", chainId: WalletLinkConstants.supportedChainId,
+            network: WalletLinkConstants.supportedNetwork, chainInstanceId: btcb2Hash,
+            walletAddress: addr, nonce: "nonce_ui_002", expiresAtMs: expiresAtMs
+        )
+
+        final class UICtrlMockExchangeProtocol: URLProtocol {
+            nonisolated(unsafe) static var pathsCalled: [String] = []
+            nonisolated(unsafe) static var challengeJSON: [String: Any] = [:]
+            nonisolated(unsafe) static var signingMessage: String = ""
+            nonisolated(unsafe) static var currentRequestId: String = ""
+            nonisolated(unsafe) static var expiresAtMs: Int64 = 0
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.pathsCalled.append(path)
+                let payload: Data
+                switch path {
+                case "/api/v1/wallet-link/start":
+                    payload = try! JSONSerialization.data(withJSONObject: [
+                        "protocol": "sentinel-wallet-link/v1",
+                        "pairing_id": "pair_int03_synth_0001",
+                        "device_credential": "devcred_ui_mock_001",
+                        "verification_code": "K9M2-P4Q7",
+                        "expires_at_ms": Self.expiresAtMs,
+                        "verification_origin": "https://localhost:18443",
+                        "chain_id": "BTCB2",
+                        "network": "regtest",
+                        "chain_instance_id": "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b",
+                        "status": "pending"
+                    ])
+                case "/api/v1/wallet-link/status":
+                    payload = try! JSONSerialization.data(withJSONObject: [
+                        "protocol": "sentinel-wallet-link/v1",
+                        "pairing_id": "pair_int03_synth_0001",
+                        "status": "browser_approved",
+                        "trading_enabled": false,
+                        "proof_profile_ratified": false,
+                        "expires_at_ms": Self.expiresAtMs,
+                        "account_ref": "acctref_maker_synth_0001",
+                        "challenge": Self.challengeJSON,
+                        "signing_message": Self.signingMessage
+                    ])
+                case "/api/v1/wallet-link/proof":
+                    payload = try! JSONSerialization.data(withJSONObject: [
+                        "pairing_id": "pair_int03_synth_0001",
+                        "request_id": Self.currentRequestId,
+                        "address": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                        "sig_scheme": "bip322-simple-p2wpkh-v0",
+                        "proof_b64": "AkgwRQIhANbU3VEfXHAakSYhdOsyl7l7Zwdc+Dsvzp206e6iIQ4yAiBwCHrqTOMH6Ht16uyZ4gMeUzQjIUf0SLPoa/okjX6pJQEhA081W9y3zAr3KO88zrlhXZBoS7Wyyl+FmrDwtwQHWHGq",
+                        "status": "proof_pending",
+                        "trading_enabled": false,
+                        "verified": false,
+                        "gate_status": "UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE"
+                    ])
+                default:
+                    payload = Data("{}".utf8)
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        final class UICtrlMockRPCProtocol: URLProtocol {
+            nonisolated(unsafe) static var methods: [String] = []
+            nonisolated(unsafe) static var checkpointHash: String = ""
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let bodyData: Data
+                if let b = request.httpBody { bodyData = b }
+                else if let stream = request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var acc = Data()
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        acc.append(buf, count: n)
+                    }
+                    bodyData = acc
+                } else { bodyData = Data() }
+                let json = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+                let method = json["method"] as? String ?? "unknown"
+                let params = json["params"] as? [Any] ?? []
+                Self.methods.append(method)
+                let res: Any
+                switch method {
+                case "getblockchaininfo":
+                    res = ["chain": "regtest", "blocks": 105, "headers": 105, "bestblockhash": Self.checkpointHash, "verificationprogress": 1.0, "initialblockdownload": false, "pruned": false]
+                case "getblockhash":
+                    res = ((params.first as? Int ?? 0) == 0) ? WalletLinkConstants.canonicalRegtestGenesisHash : Self.checkpointHash
+                case "getaddressinfo":
+                    res = ["address": params.first as? String ?? "", "ismine": true, "iswitness": true, "witness_version": 0]
+                case "signmessage":
+                    res = "AkgwRQIhANbU3VEfXHAakSYhdOsyl7l7Zwdc+Dsvzp206e6iIQ4yAiBwCHrqTOMH6Ht16uyZ4gMeUzQjIUf0SLPoa/okjX6pJQEhA081W9y3zAr3KO88zrlhXZBoS7Wyyl+FmrDwtwQHWHGq"
+                case "verifymessage":
+                    res = true
+                default:
+                    res = NSNull()
+                }
+                let payload = try! JSONSerialization.data(withJSONObject: ["result": res, "error": NSNull(), "id": json["id"] ?? 1])
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        func challengeDict(_ c: WalletLinkChallenge) -> [String: Any] {
+            [
+                "protocol": c.protocolId, "operation": c.operation, "pairing_id": c.pairingId,
+                "request_id": c.requestId, "origin": c.origin, "account_ref": c.accountRef,
+                "chain_id": c.chainId, "network": c.network, "chain_instance_id": c.chainInstanceId,
+                "wallet_address": c.walletAddress, "nonce": c.nonce, "expires_at_ms": c.expiresAtMs,
+                "purpose": c.purpose, "scope": c.scope
+            ]
+        }
+
+        UICtrlMockExchangeProtocol.pathsCalled = []
+        UICtrlMockExchangeProtocol.expiresAtMs = expiresAtMs
+        UICtrlMockExchangeProtocol.challengeJSON = challengeDict(ch1)
+        UICtrlMockExchangeProtocol.currentRequestId = ch1.requestId
+        UICtrlMockExchangeProtocol.signingMessage = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: ch1)
+
+        UICtrlMockRPCProtocol.methods = []
+        UICtrlMockRPCProtocol.checkpointHash = btcb2Hash
+
+        let exchCfg = URLSessionConfiguration.ephemeral
+        exchCfg.protocolClasses = [UICtrlMockExchangeProtocol.self]
+        let rpcCfg = URLSessionConfiguration.ephemeral
+        rpcCfg.protocolClasses = [UICtrlMockRPCProtocol.self]
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("int04zw-ui-ctrl-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = try WalletLinkPairingStore(storageDirectory: tmpDir)
+        let client = try WalletLinkClient(trustedOrigins: [origin], urlSession: URLSession(configuration: exchCfg))
+        let rpc = BitcoinRPCClient(host: "127.0.0.1", port: 28743, user: "u", password: "p", urlSession: URLSession(configuration: rpcCfg), isBroadcastRestricted: true)
+        let cp = try WalletLinkChainCheckpoint(checkpointHeight: 101, chainInstanceId: btcb2Hash)
+
+        final class MutableSessionBox: @unchecked Sendable {
+            var session: WalletAuthCapability?
+            init(_ session: WalletAuthCapability?) { self.session = session }
+        }
+        let sessionBox = MutableSessionBox(WalletAuthCapability(username: "alice", expiresAt: Date(timeIntervalSince1970: Double(nowMs + 300_000) / 1000.0)))
+        let sessionProvider = MockSessionProvider { sessionBox.session }
+
+        let proofService = WalletOwnershipProofService(
+            rpcClient: rpc, checkpoint: cp,
+            authorizer: MockAuthorizer { _ in true },
+            sessionProvider: sessionProvider,
+            clock: { nowMs }
+        )
+        let coordinator = SentinelExchangeOptInHostCoordinator(
+            trustedOrigin: origin, ownerUsername: "alice", walletName: "regtest_wallet",
+            selectedAddress: addr, checkpointHeight: 101, btcb2ChainInstanceId: btcb2Hash,
+            client: client, pairingStore: store, proofService: proofService,
+            sessionProvider: sessionProvider, clock: { nowMs }
+        )
+
+        // Exercise the EXACT SAME UI controller used by SentinelExchangeH5DisposableHostApp!
+        let controller = H5DisposableHostController(
+            hostCoordinator: coordinator,
+            sessionProvider: sessionProvider,
+            btcChainInstanceId: btcHash,
+            clock: { nowMs }
+        )
+
+        // 1. startPairing -> activeRecord populated, no challenge displayed, not auto-confirmed
+        let started = try await controller.startPairing()
+        XCTAssertEqual(started.pairingId, "pair_int03_synth_0001")
+        XCTAssertNil(controller.displayedChallenge)
+        XCTAssertFalse(controller.userConfirmedNonSpending)
+
+        // 2. refreshStatus -> validates & displays exact challenge fields; NEVER auto-confirmed!
+        _ = try await controller.refreshStatus()
+        XCTAssertEqual(controller.displayedChallenge, ch1)
+        XCTAssertEqual(controller.displayedChallenge?.origin, origin)
+        XCTAssertEqual(controller.displayedChallenge?.accountRef, "acctref_maker_synth_0001")
+        XCTAssertEqual(controller.displayedChallenge?.walletAddress, addr)
+        XCTAssertEqual(controller.displayedChallenge?.chainInstanceId, btcb2Hash)
+        XCTAssertFalse(controller.userConfirmedNonSpending)
+        XCTAssertNil(controller.displayedSnapshot)
+
+        // 3. Attempting approveAndProve BEFORE explicit user confirmation -> fails closed with ZERO RPC/proof calls
+        UICtrlMockRPCProtocol.methods = []
+        do {
+            _ = try await controller.approveAndProve(walletPassphrase: "pass")
+            XCTFail("Expected unconfirmed approveAndProve to fail closed")
+        } catch let err as WalletLinkError {
+            guard case .staleAuthorityRejected = err else { return XCTFail("Expected staleAuthorityRejected, got \(err)") }
+        }
+        XCTAssertTrue(UICtrlMockRPCProtocol.methods.isEmpty, "Unconfirmed UI action must make ZERO RPC calls")
+
+        // 4. Operator cancels displayed challenge -> clears challenge/snapshot/toggle -> approveAndProve fails with ZERO RPC
+        controller.userConfirmedNonSpending = true
+        _ = try await controller.confirmDisplayedChallengeNonSpending()
+        XCTAssertNotNil(controller.displayedSnapshot)
+        controller.cancelDisplayedChallenge()
+        XCTAssertNil(controller.displayedChallenge)
+        XCTAssertNil(controller.displayedSnapshot)
+        XCTAssertFalse(controller.userConfirmedNonSpending)
+        UICtrlMockRPCProtocol.methods = []
+        do {
+            _ = try await controller.approveAndProve(walletPassphrase: "pass")
+            XCTFail("Expected canceled challenge to block approveAndProve")
+        } catch {}
+        XCTAssertTrue(UICtrlMockRPCProtocol.methods.isEmpty)
+
+        // 5. Refresh restores ch1; operator confirms ch1; Exchange rotates to ch2 on refresh -> prior confirmation invalidated!
+        _ = try await controller.refreshStatus()
+        controller.userConfirmedNonSpending = true
+        _ = try await controller.confirmDisplayedChallengeNonSpending()
+        XCTAssertEqual(controller.displayedSnapshot?.requestId, "req_ui_001")
+
+        UICtrlMockExchangeProtocol.challengeJSON = challengeDict(ch2)
+        UICtrlMockExchangeProtocol.currentRequestId = ch2.requestId
+        UICtrlMockExchangeProtocol.signingMessage = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: ch2)
+        _ = try await controller.refreshStatus()
+        XCTAssertEqual(controller.displayedChallenge?.requestId, "req_ui_002")
+        XCTAssertFalse(controller.userConfirmedNonSpending, "Challenge rotation on refresh must clear user confirmation")
+        XCTAssertNil(controller.displayedSnapshot, "Challenge rotation on refresh must clear prior snapshot")
+
+        // 6. Logout clears displayed challenge and blocks approveAndProve with ZERO RPC
+        await controller.logout()
+        sessionBox.session = nil
+        XCTAssertNil(controller.displayedChallenge)
+        XCTAssertFalse(controller.isAuthenticated)
+        UICtrlMockRPCProtocol.methods = []
+        do {
+            _ = try await controller.approveAndProve(walletPassphrase: "pass")
+            XCTFail("Expected logged-out session to block approveAndProve")
+        } catch let err as WalletLinkError {
+            guard case .unauthenticated = err else { return XCTFail("Expected unauthenticated, got \(err)") }
+        }
+        XCTAssertTrue(UICtrlMockRPCProtocol.methods.isEmpty)
+
+        // 7. Fresh session -> refresh -> explicit user confirmation -> confirmDisplayedChallengeNonSpending -> approveAndProve reaches proof path!
+        sessionBox.session = WalletAuthCapability(username: "alice", expiresAt: Date(timeIntervalSince1970: Double(nowMs + 300_000) / 1000.0))
+        _ = try await controller.refreshStatus()
+        XCTAssertEqual(controller.displayedChallenge?.requestId, "req_ui_002")
+        controller.userConfirmedNonSpending = true
+        let snap = try await controller.confirmDisplayedChallengeNonSpending()
+        XCTAssertEqual(snap.requestId, "req_ui_002")
+
+        let (provedRec, artifact) = try await controller.approveAndProve(walletPassphrase: "pass")
+        XCTAssertEqual(provedRec.state, .proofPending)
+        XCTAssertEqual(provedRec.verificationStatus, .unverifiedNoTrading)
+        XCTAssertEqual(artifact.requestId, "req_ui_002")
+        XCTAssertTrue(UICtrlMockExchangeProtocol.pathsCalled.contains("/api/v1/wallet-link/proof"))
+        XCTAssertFalse(controller.userConfirmedNonSpending, "Confirmation toggle must reset after proof")
+        XCTAssertNil(controller.displayedSnapshot, "Snapshot must be consumed after proof")
+    }
+
+    // MARK: - INT-04ZW W2: Launch Admission Descriptor, Executable SHA-256, Path Isolation & Atomic Single-Attempt Consumption
+
+    func testH5LaunchAdmissionGateEnforcesDescriptorExecutableDigestPathIsolationAndSingleAttempt() throws {
+        let btcb2Hash = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
+        let btcHash = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+        let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("h5-int04zw-admit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ca = try generateEphemeralTestCADER(in: tmpDir)
+        let fakeExecURL = tmpDir.appendingPathComponent("SentinelExchangeH5DisposableHost")
+        let fakeExecData = Data("fake-executable-bytes-int04zw".utf8)
+        try fakeExecData.write(to: fakeExecURL)
+        let execSHA = SHA256.hash(data: fakeExecData).map { String(format: "%02x", $0) }.joined()
+
+        let manifestJSON = """
+        {
+          "manifest_id": "int03r-dual-ledger-regtest-manifest-v1",
+          "attempt_id": "h5-single-001",
+          "scope": "REGTEST_FIXTURE_ONLY",
+          "authoritative": false,
+          "proof_profile_ratified": false,
+          "trading_enabled": false,
+          "exchange_origin": "https://localhost:18443",
+          "distinct_checkpoints_verified": true,
+          "ledgers": {
+            "BTCB2": {
+              "chain_id": "BTCB2",
+              "network": "regtest",
+              "checkpoint_height": 101,
+              "chain_instance_id": "\(btcb2Hash)",
+              "observer_subversion": "/Satoshi:29.4.3/Knots:20260508/",
+              "observer_verified_via_rpc": true,
+              "p2p_peer": "127.0.0.1:28644"
+            },
+            "BTC": {
+              "chain_id": "BTC",
+              "network": "regtest",
+              "checkpoint_height": 101,
+              "chain_instance_id": "\(btcHash)",
+              "observer_subversion": "/Satoshi:30.5.0/",
+              "distinct_bitcoin_core_binary": true,
+              "observer_verified_via_rpc": true,
+              "p2p_peer": "127.0.0.1:28646"
+            }
+          }
+        }
+        """
+        let manifestData = Data(manifestJSON.utf8)
+        let manifestURL = tmpDir.appendingPathComponent("manifest.json")
+        try manifestData.write(to: manifestURL)
+        let manifestSHA = SHA256.hash(data: manifestData).map { String(format: "%02x", $0) }.joined()
+
+        let ledgerDir = tmpDir.appendingPathComponent("attempt_ledger")
+        let freshRoot = tmpDir.appendingPathComponent("fresh_root_1")
+
+        func writeDescriptor(
+            name: String,
+            scmAttested: Bool = true,
+            execHash: String = execSHA,
+            disposableRoot: String = freshRoot.path,
+            p2pPort: Int = 28744,
+            extraField: String = "",
+            mode: Int = 0o600
+        ) throws -> URL {
+            let body = """
+            {
+              "schema_version": "sentinel-h5-local-release-descriptor-v1",
+              "scm_readback_attested_by_operator": \(scmAttested ? "true" : "false"),
+              "h3_pass_msg_id": "MSG:h3-pass-canonical-001",
+              "architect_release_msg_id": "MSG:arch-h5-release-canonical-001",
+              "attempt_id": "h5-single-001",
+              "expected_exchange_commit": "3ff1c9811547c457c53fbe6ce68af497b571e79c",
+              "expected_wallet_commit": "2096acb7868d1c110052e7a8adc08b87499994e4",
+              "expected_executable_sha256": "\(execHash)",
+              "manifest_path": "\(manifestURL.path)",
+              "manifest_sha256": "\(manifestSHA)",
+              "ca_der_path": "\(ca.url.path)",
+              "ca_der_sha256": "\(ca.sha256Hex)",
+              "approved_disposable_root": "\(disposableRoot)",
+              "expected_btcb2_checkpoint_height": 101,
+              "expected_btcb2_chain_instance_id": "\(btcb2Hash)",
+              "expected_btc_chain_instance_id": "\(btcHash)",
+              "wallet_rpc_port": 28743,
+              "wallet_p2p_port": \(p2pPort),
+              "disposable_operator_username": "disposable_op",
+              "disposable_wallet_name": "disposable_wallet",
+              "disposable_wallet_address": "\(addr)"\(extraField)
+            }
+            """
+            let url = tmpDir.appendingPathComponent(name)
+            try Data(body.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            return url
+        }
+
+        // 1. Non-0600 descriptor rejected fail-closed
+        let worldReadable = try writeDescriptor(name: "desc_0644.json", mode: 0o644)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: worldReadable, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 2. Unknown/secret key in descriptor rejected fail-closed
+        let withSecret = try writeDescriptor(name: "desc_secret.json", extraField: ", \"rpc_password\": \"nope\"")
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: withSecret, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 3. scm_readback_attested_by_operator=false rejected fail-closed
+        let unattested = try writeDescriptor(name: "desc_unattested.json", scmAttested: false)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: unattested, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 4. Executable SHA-256 mismatch rejected fail-closed
+        let badExec = try writeDescriptor(name: "desc_badexec.json", execHash: String(repeating: "a", count: 64))
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: badExec, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 5. Production path or symlink rejected fail-closed
+        let prodDesc = try writeDescriptor(name: "desc_prod.json", disposableRoot: "/Users/computer/Library/Application Support/NodePocketBTCB2")
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: prodDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+        let symlinkRoot = tmpDir.appendingPathComponent("symlink_root")
+        try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: tmpDir)
+        let symDesc = try writeDescriptor(name: "desc_sym.json", disposableRoot: symlinkRoot.appendingPathComponent("sub").path)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: symDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 6. P2P port overlapping Exchange reserved range (28643-28646) rejected fail-closed
+        let badPortDesc = try writeDescriptor(name: "desc_badport.json", p2pPort: 28644)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: badPortDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        ))
+
+        // 7. Non-0600 RPC credential file rejected fail-closed; valid 0600 loads user:pass cleanly
+        let badCredsURL = tmpDir.appendingPathComponent("rpc_0644.cookie")
+        try Data("disposable_u:disposable_p\n".utf8).write(to: badCredsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: badCredsURL.path)
+        XCTAssertThrowsError(try H5RPCCredentialLoader.loadFromProtectedFile(at: badCredsURL))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: badCredsURL.path)
+        let creds = try H5RPCCredentialLoader.loadFromProtectedFile(at: badCredsURL)
+        XCTAssertEqual(creds.user, "disposable_u")
+        XCTAssertEqual(creds.password, "disposable_p")
+
+        // 8. Valid 0600 descriptor admits ONCE and constructs real H5DisposableNativeTestHostComposition
+        let validDesc = try writeDescriptor(name: "desc_valid.json")
+        let (ctx, preparedRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: validDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        )
+        XCTAssertEqual(ctx.attemptId, "h5-single-001")
+        XCTAssertEqual(ctx.h3PassMsgId, "MSG:h3-pass-canonical-001")
+        XCTAssertEqual(ctx.architectH5ReleaseMsgId, "MSG:arch-h5-release-canonical-001")
+        let comp = try H5DisposableNativeTestHostComposition(
+            manifest: ctx,
+            disposableDataDirectory: preparedRoot,
+            disposableRPCUser: creds.user,
+            disposableRPCPassword: creds.password
+        )
+        XCTAssertTrue(comp.rpcClient.isBroadcastRestricted)
+
+        // 9. Replay of the SAME attempt_id (even with a fresh empty root) MUST fail closed atomically!
+        let freshRoot2 = tmpDir.appendingPathComponent("fresh_root_2")
+        let replayDesc = try writeDescriptor(name: "desc_replay.json", disposableRoot: freshRoot2.path)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+            descriptorURL: replayDesc, executableURL: fakeExecURL, attemptLedgerDirectory: ledgerDir
+        )) { err in
+            guard case .staleAuthorityRejected = err as? WalletLinkError else {
+                return XCTFail("Expected staleAuthorityRejected on replayed attempt_id, got \(err)")
+            }
+        }
+    }
 }

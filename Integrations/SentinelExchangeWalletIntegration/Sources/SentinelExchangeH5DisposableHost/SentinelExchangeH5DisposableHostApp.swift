@@ -3,221 +3,208 @@ import NodePocketCore
 import SentinelExchangeWalletIntegration
 import SentinelExchangeWalletIntegrationUI
 
-/// Separate non-shipping disposable H5 qualification executable (`INT-04YW` W1).
+/// Separate non-shipping disposable H5 qualification executable (`INT-04ZW` W1/W2).
 ///
-/// Strict launch invariants (all fail closed if absent or mismatched):
-/// - Requires recorded Architect H5 release ID (`SENTINEL_H5_ARCHITECT_RELEASE_MSG_ID=MSG:...`)
-/// - Loads & SHA-256 verifies Exchange's sanitized manifest (`SENTINEL_H5_MANIFEST_PATH` + `SENTINEL_H5_MANIFEST_SHA256`)
-/// - Loads & SHA-256 verifies pinned X.509 test CA DER (`SENTINEL_H5_CA_DER_PATH` + `SENTINEL_H5_CA_DER_SHA256`)
-/// - Uses fresh isolated `SENTINEL_H5_DISPOSABLE_DIR` and Wallet RPC port disjoint from Exchange `28643-28646`
-/// - Authenticates via existing core `WalletAuthCoordinator.login(username:password:totpCode:)`
-/// - Wires `WalletLinkSheetView`, explicit displayed-challenge confirmation (`DisplayedChallengeConsentSnapshot`),
-///   and `TradePreviewSheetView(validatedPreview:)` to `H5DisposableNativeTestHostComposition`
-/// - Never logs credentials, never touches production data, never signs transactions or broadcasts.
+/// Strict launch admission invariants (all fail closed BEFORE any network operation):
+/// - Trusted operator/launcher independently reads back canonical H3 PASS and Architect H5 release from SCM,
+///   then supplies a `0600` non-symlink local release descriptor (`SENTINEL_H5_RELEASE_DESCRIPTOR_PATH`, zero secrets)
+///   binding exact Exchange/Wallet commits, running executable SHA-256, manifest/CA SHA-256, exact ledger heights/anchors,
+///   isolated Wallet RPC/P2P ports disjoint from Exchange `28643-28646`, and a fresh empty disposable root.
+/// - Atomically consumes the single `attempt_id` in `SENTINEL_H5_ATTEMPT_LEDGER_DIR` via `O_CREAT | O_EXCL` before any network call.
+/// - Loads disposable Knots RPC credentials strictly from a `0600` non-symlink file (`SENTINEL_H5_RPC_CREDS_FILE`, `user:pass` / `.cookie`),
+///   never from process environment variables and never logged.
+/// - Authenticates via existing core `WalletAuthCoordinator.login` and drives the full UI workflow through
+///   `H5DisposableHostController` + `WalletLinkSheetView` + `TradePreviewSheetView(validatedPreview:)`.
 @main
 struct SentinelExchangeH5DisposableHostApp: App {
-    private let startupResult: Result<H5DisposableNativeTestHostComposition, Error>
+    private let startupResult: Result<H5DisposableHostController, Error>
+
+    init() {
+        self.startupResult = Self.bootstrapFromProtectedAdmission()
+    }
+
+    var body: some Scene {
+        WindowGroup("Sentinel H5 Disposable Qualification Host (Non-Shipping)") {
+            switch startupResult {
+            case .failure(let err):
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Sentinel H5 Disposable Qualification Host (Non-Shipping)")
+                        .font(.title3).bold()
+                    Text("REGTEST QUALIFICATION ONLY — NO TRANSACTION SIGNING / NO SPENDING / NO BROADCAST / NO PRODUCTION DATA")
+                        .font(.caption).bold().foregroundColor(.orange)
+                    Text("STARTUP DENIED (FAIL-CLOSED): \(err.localizedDescription)")
+                        .foregroundColor(.red)
+                        .font(.callout)
+                }
+                .padding(20)
+                .frame(minWidth: 620, minHeight: 220)
+            case .success(let controller):
+                H5DisposableHostRootView(controller: controller)
+            }
+        }
+    }
+
+    @MainActor
+    private static func bootstrapFromProtectedAdmission() -> Result<H5DisposableHostController, Error> {
+        let env = ProcessInfo.processInfo.environment
+        func req(_ key: String) throws -> String {
+            guard let v = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
+                throw WalletLinkError.unauthenticated("Missing required H5 launch admission variable '\(key)'.")
+            }
+            return v
+        }
+        do {
+            let descriptorURL = URL(fileURLWithPath: try req("SENTINEL_H5_RELEASE_DESCRIPTOR_PATH"))
+            let ledgerDirURL = URL(fileURLWithPath: try req("SENTINEL_H5_ATTEMPT_LEDGER_DIR"))
+            let rpcCredsURL = URL(fileURLWithPath: try req("SENTINEL_H5_RPC_CREDS_FILE"))
+
+            let executableURL: URL
+            if let bundleExec = Bundle.main.executableURL {
+                executableURL = bundleExec
+            } else {
+                executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+            }
+
+            let (manifest, freshRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttempt(
+                descriptorURL: descriptorURL,
+                executableURL: executableURL,
+                attemptLedgerDirectory: ledgerDirURL
+            )
+            let rpcCreds = try H5RPCCredentialLoader.loadFromProtectedFile(at: rpcCredsURL)
+
+            let composition = try H5DisposableNativeTestHostComposition(
+                manifest: manifest,
+                disposableDataDirectory: freshRoot,
+                disposableRPCUser: rpcCreds.user,
+                disposableRPCPassword: rpcCreds.password
+            )
+            return .success(H5DisposableHostController(composition: composition))
+        } catch {
+            return .failure(error)
+        }
+    }
+}
+
+private struct H5DisposableHostRootView: View {
+    @ObservedObject var controller: H5DisposableHostController
 
     @State private var operatorPassword: String = ""
     @State private var operatorTOTP: String = ""
     @State private var walletPassphrase: String = ""
     @State private var previewRequestId: String = "req_h5_preview_0001"
-    @State private var isAuthenticated: Bool = false
-    @State private var statusBanner: String = "Awaiting local disposable operator login via WalletAuthCoordinator."
-    @State private var activeRecord: WalletLinkPairingRecord?
-    @State private var pendingDisplayedChallenge: DisplayedChallengeConsentSnapshot?
-    @State private var validatedPreview: ValidatedTradePreview?
     @State private var showWalletLinkSheet: Bool = false
 
-    init() {
-        self.startupResult = Self.bootstrapFromEnvironment()
-    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Sentinel H5 Disposable Qualification Host (Non-Shipping)")
+                .font(.title3).bold()
+            Text("REGTEST QUALIFICATION ONLY — NO TRANSACTION SIGNING / NO SPENDING / NO BROADCAST / NO PRODUCTION DATA")
+                .font(.caption).bold().foregroundColor(.orange)
 
-    var body: some Scene {
-        WindowGroup("Sentinel H5 Disposable Qualification Host (Non-Shipping)") {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Sentinel H5 Disposable Qualification Host (Non-Shipping)")
-                    .font(.title3).bold()
-                Text("REGTEST QUALIFICATION ONLY — NO TRANSACTION SIGNING / NO SPENDING / NO BROADCAST / NO PRODUCTION DATA")
-                    .font(.caption).bold().foregroundColor(.orange)
+            if let manifest = controller.composition?.manifest {
+                Text("Attempt: \(manifest.attemptId) | Release: \(manifest.architectH5ReleaseMsgId) | H3: \(manifest.h3PassMsgId)")
+                    .font(.caption)
+                Text("Origin: \(manifest.trustedHTTPSOrigin) | BTCB2 Anchor: \(manifest.btcb2ChainInstanceId.prefix(16))… | Ports: RPC \(manifest.localKnotsRPCPort) / P2P \(manifest.localKnotsP2PPort)")
+                    .font(.caption).foregroundColor(.secondary)
+            }
 
-                switch startupResult {
-                case .failure(let err):
-                    Text("STARTUP DENIED (FAIL-CLOSED): \(err.localizedDescription)")
-                        .foregroundColor(.red)
-                        .font(.callout)
-                case .success(let comp):
-                    Text("Attempt: \(comp.manifest.attemptId) | Release: \(comp.manifest.architectH5ReleaseMsgId)")
-                        .font(.caption)
-                    Text("Origin: \(comp.manifest.trustedHTTPSOrigin) | BTCB2 Anchor: \(comp.manifest.btcb2ChainInstanceId.prefix(16))…")
-                        .font(.caption).foregroundColor(.secondary)
-
-                    GroupBox("1. Disposable Operator Login (Core WalletAuthCoordinator)") {
-                        HStack {
-                            SecureField("Disposable Password", text: $operatorPassword)
-                            TextField("TOTP (6 digits)", text: $operatorTOTP)
-                                .frame(width: 110)
-                            Button("Login") {
-                                Task {
-                                    do {
-                                        _ = try await comp.authCoordinator.login(
-                                            username: comp.manifest.disposableOperatorUsername,
-                                            password: operatorPassword,
-                                            totpCode: operatorTOTP
-                                        )
-                                        isAuthenticated = await comp.sessionProvider.currentActiveSession() != nil
-                                        statusBanner = "Authenticated disposable operator session via core WalletAuthCoordinator."
-                                    } catch {
-                                        isAuthenticated = false
-                                        statusBanner = "Login failed closed: \(error.localizedDescription)"
-                                    }
-                                }
+            GroupBox("1. Disposable Operator Login (Core WalletAuthCoordinator)") {
+                HStack {
+                    SecureField("Disposable Password", text: $operatorPassword)
+                    TextField("TOTP (6 digits)", text: $operatorTOTP)
+                        .frame(width: 110)
+                    Button("Login") {
+                        Task {
+                            _ = try? await controller.login(password: operatorPassword, totpCode: operatorTOTP)
+                            operatorPassword = ""
+                            operatorTOTP = ""
+                        }
+                    }
+                    if controller.isAuthenticated {
+                        Button("Logout") {
+                            Task {
+                                await controller.logout()
+                                walletPassphrase = ""
                             }
                         }
                     }
-
-                    GroupBox("2. Wallet-Link & Validated Read-Only Preview") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            SecureField("Disposable Wallet Passphrase (for BIP-322 ownership message only)", text: $walletPassphrase)
-                            HStack(spacing: 10) {
-                                Button("Open Wallet-Link Sheet") { showWalletLinkSheet = true }
-                                    .disabled(!isAuthenticated)
-                                TextField("Preview Request ID", text: $previewRequestId)
-                                    .frame(width: 180)
-                                Button("Fetch Validated Preview") {
-                                    Task {
-                                        guard let rec = activeRecord else {
-                                            statusBanner = "Start and approve pairing before fetching trade preview."
-                                            return
-                                        }
-                                        do {
-                                            validatedPreview = try await comp.hostCoordinator.fetchValidatedPreview(
-                                                for: rec,
-                                                requestId: previewRequestId,
-                                                participantRole: .maker,
-                                                expectedBTCChainInstanceId: comp.manifest.btcChainInstanceId
-                                            )
-                                            statusBanner = "Validated read-only trade preview loaded."
-                                        } catch {
-                                            validatedPreview = nil
-                                            statusBanner = "Preview rejected fail-closed: \(error.localizedDescription)"
-                                        }
-                                    }
-                                }
-                                .disabled(!isAuthenticated || activeRecord == nil)
-                            }
-                        }
-                    }
-
-                    Text("Status: \(statusBanner)").font(.caption)
                 }
             }
-            .padding(20)
-            .frame(minWidth: 620, minHeight: 320)
-            .sheet(isPresented: $showWalletLinkSheet) {
-                if case .success(let comp) = startupResult {
-                    WalletLinkSheetView(
-                        ownerUsername: comp.manifest.disposableOperatorUsername,
-                        walletName: comp.manifest.disposableWalletName,
-                        selectedAddress: comp.manifest.disposableWalletAddress,
-                        trustedOrigin: comp.manifest.trustedHTTPSOrigin,
-                        checkpointHeight: comp.manifest.btcb2CheckpointHeight,
-                        chainInstanceId: comp.manifest.btcb2ChainInstanceId,
-                        isOperatorAuthenticated: isAuthenticated,
-                        initialRecord: activeRecord,
-                        onStartPairing: {
-                            let rec = try await comp.hostCoordinator.startPairing()
-                            activeRecord = rec
-                            return rec
-                        },
-                        onRefreshStatus: { rec in
-                            let updated = try await comp.hostCoordinator.refreshStatus(for: rec)
-                            activeRecord = updated
-                            return updated
-                        },
-                        onApproveAndProve: { rec in
-                            guard let displayed = pendingDisplayedChallenge else {
-                                throw WalletLinkError.staleAuthorityRejected(
-                                    "Explicit displayed challenge snapshot required before approving ownership proof."
+
+            GroupBox("2. Wallet-Link & Validated Read-Only Preview") {
+                VStack(alignment: .leading, spacing: 8) {
+                    SecureField("Disposable Wallet Passphrase (for BIP-322 ownership message only)", text: $walletPassphrase)
+                    HStack(spacing: 10) {
+                        Button("Open Wallet-Link Sheet") { showWalletLinkSheet = true }
+                            .disabled(!controller.isAuthenticated)
+                        TextField("Preview Request ID", text: $previewRequestId)
+                            .frame(width: 180)
+                        Button("Fetch Validated Preview") {
+                            Task {
+                                _ = try? await controller.fetchValidatedPreview(
+                                    requestId: previewRequestId,
+                                    participantRole: .maker
                                 )
                             }
-                            let (updated, _) = try await comp.hostCoordinator.approveAndProve(
-                                for: rec,
-                                displayedChallenge: displayed,
-                                walletPassphrase: walletPassphrase
-                            )
-                            activeRecord = updated
-                            return updated
-                        },
-                        onRevokePairing: { rec in
-                            let (revoked, _) = try await comp.hostCoordinator.revokePairing(for: rec)
-                            activeRecord = revoked
-                            return revoked
                         }
-                    )
+                        .disabled(!controller.isAuthenticated || controller.activeRecord == nil)
+                    }
                 }
             }
-            .sheet(item: Binding(
-                get: { validatedPreview.map { IdentifiablePreview(value: $0) } },
-                set: { if $0 == nil { validatedPreview = nil } }
-            )) { item in
-                TradePreviewSheetView(validatedPreview: item.value)
+
+            Text("Status: \(controller.statusBanner)").font(.caption)
+            if let err = controller.lastErrorMessage {
+                Text("Error: \(err)").font(.caption).foregroundColor(.red)
             }
         }
-    }
-
-    private struct IdentifiablePreview: Identifiable {
-        let id = UUID()
-        let value: ValidatedTradePreview
-    }
-
-    private static func bootstrapFromEnvironment() -> Result<H5DisposableNativeTestHostComposition, Error> {
-        let env = ProcessInfo.processInfo.environment
-        func reqEnv(_ k: String) throws -> String {
-            guard let v = env[k], !v.isEmpty else {
-                throw WalletLinkError.unauthenticated("Missing required H5 launch variable '\(k)'.")
+        .padding(20)
+        .frame(minWidth: 640, minHeight: 340)
+        .sheet(isPresented: $showWalletLinkSheet) {
+            if let manifest = controller.composition?.manifest {
+                WalletLinkSheetView(
+                    ownerUsername: manifest.disposableOperatorUsername,
+                    walletName: manifest.disposableWalletName,
+                    selectedAddress: manifest.disposableWalletAddress,
+                    trustedOrigin: manifest.trustedHTTPSOrigin,
+                    checkpointHeight: manifest.btcb2CheckpointHeight,
+                    chainInstanceId: manifest.btcb2ChainInstanceId,
+                    isOperatorAuthenticated: controller.isAuthenticated,
+                    initialRecord: controller.activeRecord,
+                    displayedChallenge: controller.displayedChallenge,
+                    userConfirmedNonSpending: $controller.userConfirmedNonSpending,
+                    onStartPairing: {
+                        try await controller.startPairing()
+                    },
+                    onRefreshStatus: { _ in
+                        try await controller.refreshStatus()
+                    },
+                    onConfirmDisplayedChallenge: {
+                        _ = try await controller.confirmDisplayedChallengeNonSpending()
+                    },
+                    onCancelDisplayedChallenge: {
+                        controller.cancelDisplayedChallenge()
+                    },
+                    onApproveAndProve: { _ in
+                        let res = try await controller.approveAndProve(walletPassphrase: walletPassphrase)
+                        walletPassphrase = ""
+                        return res.record
+                    },
+                    onRevokePairing: { _ in
+                        try await controller.revokePairing()
+                    }
+                )
             }
-            return v
         }
-        do {
-            let releaseMsg = try reqEnv("SENTINEL_H5_ARCHITECT_RELEASE_MSG_ID")
-            let attemptId = try reqEnv("SENTINEL_H5_ATTEMPT_ID")
-            let manifestPath = try reqEnv("SENTINEL_H5_MANIFEST_PATH")
-            let manifestSHA = try reqEnv("SENTINEL_H5_MANIFEST_SHA256")
-            let caPath = try reqEnv("SENTINEL_H5_CA_DER_PATH")
-            let caSHA = try reqEnv("SENTINEL_H5_CA_DER_SHA256")
-            let disposableDirPath = try reqEnv("SENTINEL_H5_DISPOSABLE_DIR")
-            let rpcPortStr = try reqEnv("SENTINEL_H5_WALLET_RPC_PORT")
-            guard let rpcPort = Int(rpcPortStr) else {
-                throw WalletLinkError.invalidChallengeField("Invalid SENTINEL_H5_WALLET_RPC_PORT.")
-            }
-            let opUser = try reqEnv("SENTINEL_H5_DISPOSABLE_USER")
-            let walletName = try reqEnv("SENTINEL_H5_DISPOSABLE_WALLET")
-            let walletAddr = try reqEnv("SENTINEL_H5_DISPOSABLE_ADDRESS")
-            let rpcUser = try reqEnv("SENTINEL_H5_RPC_USER")
-            let rpcPass = try reqEnv("SENTINEL_H5_RPC_PASS")
-
-            let manifest = try H5ExchangeSanitizedManifestLoader.loadAndVerify(
-                architectH5ReleaseMsgId: releaseMsg,
-                expectedAttemptId: attemptId,
-                manifestURL: URL(fileURLWithPath: manifestPath),
-                expectedManifestSHA256Hex: manifestSHA,
-                caDERURL: URL(fileURLWithPath: caPath),
-                expectedCADERSHA256Hex: caSHA,
-                disposableOperatorUsername: opUser,
-                disposableWalletName: walletName,
-                disposableWalletAddress: walletAddr,
-                localKnotsRPCPort: rpcPort
-            )
-            let comp = try H5DisposableNativeTestHostComposition(
-                manifest: manifest,
-                disposableDataDirectory: URL(fileURLWithPath: disposableDirPath),
-                disposableRPCUser: rpcUser,
-                disposableRPCPassword: rpcPass
-            )
-            return .success(comp)
-        } catch {
-            return .failure(error)
+        .sheet(item: Binding(
+            get: { controller.validatedPreview.map { PreviewSheetItem(preview: $0) } },
+            set: { _ in }
+        )) { item in
+            TradePreviewSheetView(validatedPreview: item.preview)
         }
     }
+}
+
+private struct PreviewSheetItem: Identifiable {
+    let preview: ValidatedTradePreview
+    var id: String { preview.displayModel.requestId + ":" + preview.displayModel.intentSHA256 }
 }

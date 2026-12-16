@@ -138,9 +138,27 @@ public final class SentinelExchangeOptInHostCoordinator: @unchecked Sendable {
         return record
     }
 
-    /// 2. Polls authenticated status using the stored protected `device_credential` and applies
-    /// terminal-state monotonic update (refuses delayed status resurrection of `.revoked`/`.expired`/`.denied`).
-    public func refreshStatus(for record: WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord {
+    /// Authenticated status poll result preserving the validated proof challenge and optional server signing message (`INT-04ZW` W1).
+    public struct RefreshedPairingStatus: Sendable, Equatable {
+        public let record: WalletLinkPairingRecord
+        public let validatedChallenge: WalletLinkChallenge?
+        public let serverSigningMessage: String?
+
+        public init(
+            record: WalletLinkPairingRecord,
+            validatedChallenge: WalletLinkChallenge?,
+            serverSigningMessage: String?
+        ) {
+            self.record = record
+            self.validatedChallenge = validatedChallenge
+            self.serverSigningMessage = serverSigningMessage
+        }
+    }
+
+    /// 2. Polls authenticated status using the stored protected `device_credential`, applies
+    /// terminal-state monotonic update, and validates any returned proof challenge against
+    /// independent trusted context before surfacing it to UI (`INT-04ZW` W1).
+    public func refreshStatusWithChallenge(for record: WalletLinkPairingRecord) async throws -> RefreshedPairingStatus {
         guard let cred = try pairingStore.deviceCredential(
             forPairingId: record.pairingId,
             ownerUsername: ownerUsername,
@@ -149,15 +167,44 @@ public final class SentinelExchangeOptInHostCoordinator: @unchecked Sendable {
             throw WalletLinkError.unauthenticated("Missing protected device_credential for pairing '\(record.pairingId)'.")
         }
         let resp = try await client.pollStatus(origin: trustedOrigin, pairingId: record.pairingId, deviceCredential: cred)
-        return try pairingStore.applyAuthenticatedStatusUpdate(
+        let nowMs = clock()
+        let updated = try pairingStore.applyAuthenticatedStatusUpdate(
             pairingId: record.pairingId,
             ownerUsername: ownerUsername,
             walletName: walletName,
             newState: resp.status,
             verificationStatus: .unverifiedNoTrading,
             accountRef: resp.accountRef,
-            nowMs: clock()
+            nowMs: nowMs
         )
+        guard updated.state != .revoked && updated.state != .expired && updated.state != .denied else {
+            return RefreshedPairingStatus(record: updated, validatedChallenge: nil, serverSigningMessage: nil)
+        }
+        guard let challenge = resp.challenge else {
+            return RefreshedPairingStatus(record: updated, validatedChallenge: nil, serverSigningMessage: nil)
+        }
+        try challenge.validate(
+            expectedOrigin: trustedOrigin,
+            expectedPairingId: updated.pairingId,
+            expectedAddress: selectedAddress,
+            expectedChainInstanceId: btcb2ChainInstanceId,
+            expectedAccountRef: updated.accountRef,
+            nowMs: nowMs
+        )
+        _ = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(
+            resp.signingMessage,
+            against: challenge
+        )
+        return RefreshedPairingStatus(
+            record: updated,
+            validatedChallenge: challenge,
+            serverSigningMessage: resp.signingMessage
+        )
+    }
+
+    /// Compatibility wrapper returning only the updated pairing record.
+    public func refreshStatus(for record: WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord {
+        try await refreshStatusWithChallenge(for: record).record
     }
 
     /// 3. Requires exact displayed challenge-bound consent (`DisplayedChallengeConsentSnapshot`, NOT a generic bool)

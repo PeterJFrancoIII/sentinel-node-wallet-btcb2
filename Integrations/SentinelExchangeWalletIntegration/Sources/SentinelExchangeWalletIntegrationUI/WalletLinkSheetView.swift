@@ -14,6 +14,8 @@ public struct WalletLinkSheetView: View {
     public let checkpointHeight: Int
     public let chainInstanceId: String
     public let isOperatorAuthenticated: Bool
+    public let displayedChallenge: WalletLinkChallenge?
+    public let userConfirmedNonSpending: Binding<Bool>?
 
     @State public var activeRecord: WalletLinkPairingRecord?
     @State public var statusMessage: String?
@@ -22,6 +24,8 @@ public struct WalletLinkSheetView: View {
 
     public var onStartPairing: (() async throws -> WalletLinkPairingRecord)?
     public var onRefreshStatus: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
+    public var onConfirmDisplayedChallenge: (() async throws -> Void)?
+    public var onCancelDisplayedChallenge: (() -> Void)?
     public var onApproveAndProve: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
     public var onRevokePairing: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)?
 
@@ -36,8 +40,12 @@ public struct WalletLinkSheetView: View {
         chainInstanceId: String,
         isOperatorAuthenticated: Bool,
         initialRecord: WalletLinkPairingRecord? = nil,
+        displayedChallenge: WalletLinkChallenge? = nil,
+        userConfirmedNonSpending: Binding<Bool>? = nil,
         onStartPairing: (() async throws -> WalletLinkPairingRecord)? = nil,
         onRefreshStatus: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil,
+        onConfirmDisplayedChallenge: (() async throws -> Void)? = nil,
+        onCancelDisplayedChallenge: (() -> Void)? = nil,
         onApproveAndProve: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil,
         onRevokePairing: ((WalletLinkPairingRecord) async throws -> WalletLinkPairingRecord)? = nil
     ) {
@@ -48,9 +56,13 @@ public struct WalletLinkSheetView: View {
         self.checkpointHeight = checkpointHeight
         self.chainInstanceId = chainInstanceId
         self.isOperatorAuthenticated = isOperatorAuthenticated
+        self.displayedChallenge = displayedChallenge
+        self.userConfirmedNonSpending = userConfirmedNonSpending
         _activeRecord = State(initialValue: initialRecord)
         self.onStartPairing = onStartPairing
         self.onRefreshStatus = onRefreshStatus
+        self.onConfirmDisplayedChallenge = onConfirmDisplayedChallenge
+        self.onCancelDisplayedChallenge = onCancelDisplayedChallenge
         self.onApproveAndProve = onApproveAndProve
         self.onRevokePairing = onRevokePairing
     }
@@ -125,6 +137,28 @@ public struct WalletLinkSheetView: View {
                 }
             }
 
+            if let ch = displayedChallenge {
+                GroupBox(label: Label("Displayed Ownership Challenge (Explicit Confirmation Required)", systemImage: "checkmark.shield")) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        infoRow("Origin", ch.origin)
+                        infoRow("Account Ref", ch.accountRef)
+                        infoRow("Wallet Address", ch.walletAddress)
+                        infoRow("Chain / Network", "\(ch.chainId) / \(ch.network)")
+                        infoRow("Ledger Anchor", ch.chainInstanceId)
+                        infoRow("Request ID", ch.requestId)
+                        infoRow("Expires At (ms)", "\(ch.expiresAtMs)")
+                        infoRow("Purpose", "NON-SPENDING OWNERSHIP PROOF ONLY (no funds moved, no tx signed)")
+                        if let binding = userConfirmedNonSpending {
+                            Toggle("I have verified the displayed fields above and explicitly confirm this NON-SPENDING ownership proof.", isOn: binding)
+                                .font(.caption)
+                                .padding(.top, 4)
+                        }
+                    }
+                    .font(.caption)
+                    .padding(6)
+                }
+            }
+
             if !isOperatorAuthenticated {
                 Text("Unlock local Wallet Manager authentication before approving or proving wallet ownership.")
                     .font(.caption)
@@ -159,11 +193,22 @@ public struct WalletLinkSheetView: View {
                     .buttonStyle(.bordered)
 
                     if rec.state == .browserApproved || rec.state == .proofPending {
+                        let requiresExplicitConfirm = (userConfirmedNonSpending != nil)
+                        let hasExplicitConfirm = (displayedChallenge != nil) && (userConfirmedNonSpending?.wrappedValue ?? true)
                         Button("Approve & Sign Ownership Proof") {
                             Task { await performApproveAndProve(rec) }
                         }
-                        .disabled(isBusy || !isOperatorAuthenticated || onApproveAndProve == nil)
+                        .disabled(isBusy || !isOperatorAuthenticated || onApproveAndProve == nil || (requiresExplicitConfirm && !hasExplicitConfirm))
                         .buttonStyle(.borderedProminent)
+
+                        if displayedChallenge != nil, let onCancelDisplayedChallenge {
+                            Button("Cancel Challenge") {
+                                onCancelDisplayedChallenge()
+                                statusMessage = "Displayed ownership challenge canceled."
+                            }
+                            .disabled(isBusy)
+                            .buttonStyle(.bordered)
+                        }
                     }
 
                     Spacer()
@@ -243,6 +288,9 @@ public struct WalletLinkSheetView: View {
         errorMessage = nil
         defer { isBusy = false }
         do {
+            if let onConfirmDisplayedChallenge {
+                try await onConfirmDisplayedChallenge()
+            }
             activeRecord = try await onApproveAndProve(rec)
             statusMessage = "Non-spending ownership proof submitted cleanly."
         } catch {

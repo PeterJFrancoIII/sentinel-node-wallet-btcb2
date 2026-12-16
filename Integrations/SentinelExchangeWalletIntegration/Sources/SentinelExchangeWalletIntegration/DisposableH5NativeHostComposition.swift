@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import CryptoKit
+import Darwin
 import NodePocketCore
 
 /// Exact displayed challenge-bound operator consent snapshot (`INT-04XW` W1).
@@ -62,6 +63,9 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
     public static let exchangeReservedPorts: ClosedRange<Int> = 28643...28646
 
     public let architectH5ReleaseMsgId: String
+    public let h3PassMsgId: String
+    public let expectedExchangeCommit: String
+    public let expectedWalletCommit: String
     public let attemptId: String
     public let trustedHTTPSOrigin: String
     public let pinnedTestCADER: Data
@@ -73,9 +77,13 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
     public let disposableWalletAddress: String
     public let localKnotsRPCHost: String
     public let localKnotsRPCPort: Int
+    public let localKnotsP2PPort: Int
 
     public init(
         architectH5ReleaseMsgId: String = "",
+        h3PassMsgId: String = "",
+        expectedExchangeCommit: String = "",
+        expectedWalletCommit: String = "",
         attemptId: String,
         trustedHTTPSOrigin: String,
         pinnedTestCADER: Data,
@@ -86,7 +94,8 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
         disposableWalletName: String,
         disposableWalletAddress: String,
         localKnotsRPCHost: String = "127.0.0.1",
-        localKnotsRPCPort: Int
+        localKnotsRPCPort: Int,
+        localKnotsP2PPort: Int = 28744
     ) throws {
         guard !attemptId.isEmpty else {
             throw WalletLinkError.invalidChallengeField("H5 attemptId must be non-empty.")
@@ -108,10 +117,18 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
         guard localKnotsRPCHost == "127.0.0.1" else {
             throw WalletLinkError.insecureTransport("Disposable H5 Knots RPC must remain strictly loopback 127.0.0.1.")
         }
-        guard localKnotsRPCPort > 0 && localKnotsRPCPort <= 65535 && !Self.exchangeReservedPorts.contains(localKnotsRPCPort) else {
-            throw WalletLinkError.invalidChallengeField("Wallet H5 RPC port must be valid and disjoint from Exchange observer ports 28643-28646.")
+        guard localKnotsRPCPort > 0 && localKnotsRPCPort <= 65535 &&
+              localKnotsP2PPort > 0 && localKnotsP2PPort <= 65535 &&
+              localKnotsRPCPort != localKnotsP2PPort &&
+              localKnotsRPCPort != 18443 && localKnotsP2PPort != 18443 &&
+              !Self.exchangeReservedPorts.contains(localKnotsRPCPort) &&
+              !Self.exchangeReservedPorts.contains(localKnotsP2PPort) else {
+            throw WalletLinkError.invalidChallengeField("Wallet H5 RPC/P2P ports must be distinct, != 18443, and disjoint from Exchange observer ports 28643-28646.")
         }
         self.architectH5ReleaseMsgId = architectH5ReleaseMsgId
+        self.h3PassMsgId = h3PassMsgId
+        self.expectedExchangeCommit = expectedExchangeCommit
+        self.expectedWalletCommit = expectedWalletCommit
         self.attemptId = attemptId
         self.trustedHTTPSOrigin = trustedHTTPSOrigin
         self.pinnedTestCADER = pinnedTestCADER
@@ -123,6 +140,7 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
         self.disposableWalletAddress = disposableWalletAddress
         self.localKnotsRPCHost = localKnotsRPCHost
         self.localKnotsRPCPort = localKnotsRPCPort
+        self.localKnotsP2PPort = localKnotsP2PPort
     }
 }
 
@@ -226,6 +244,326 @@ public enum H5ExchangeSanitizedManifestLoader {
             disposableWalletAddress: disposableWalletAddress,
             localKnotsRPCPort: localKnotsRPCPort
         )
+    }
+}
+
+/// Protected local release descriptor prepared by the trusted operator/launcher AFTER independently
+/// reading back canonical H3 PASS and the Architect's explicit H5 release from Shared Cognitive Memory (`INT-04ZW` W2).
+///
+/// IMPORTANT TRUST BOUNDARY:
+/// This local descriptor does NOT authenticate Shared Cognitive Memory by itself. The trusted local operator/launcher
+/// performs the canonical SCM readback, verifies exact Exchange/Wallet commits and executable SHA-256, and passes
+/// this `0600` non-symlink descriptor (with ZERO secrets) to the disposable host.
+public struct H5LocalReleaseDescriptor: Sendable, Equatable {
+    public static let requiredSchemaVersion = "sentinel-h5-local-release-descriptor-v1"
+
+    public let h3PassMsgId: String
+    public let architectReleaseMsgId: String
+    public let attemptId: String
+    public let expectedExchangeCommit: String
+    public let expectedWalletCommit: String
+    public let expectedExecutableSHA256: String
+    public let manifestURL: URL
+    public let expectedManifestSHA256: String
+    public let caDERURL: URL
+    public let expectedCADERSHA256: String
+    public let approvedDisposableRoot: URL
+    public let expectedBTCB2CheckpointHeight: Int
+    public let expectedBTCB2ChainInstanceId: String
+    public let expectedBTCChainInstanceId: String
+    public let walletRPCPort: Int
+    public let walletP2PPort: Int
+    public let disposableOperatorUsername: String
+    public let disposableWalletName: String
+    public let disposableWalletAddress: String
+}
+
+/// Launch admission gate enforcing local descriptor integrity, executable SHA-256 binding,
+/// canonical fresh owned disposable root (no symlinks / no production data), exact manifest/ledger identity,
+/// and atomic single-attempt consumption BEFORE any network operation (`INT-04ZW` W2).
+public enum H5LaunchAdmissionGate {
+    private static let allowedDescriptorKeys: Set<String> = [
+        "schema_version",
+        "scm_readback_attested_by_operator",
+        "h3_pass_msg_id",
+        "architect_release_msg_id",
+        "attempt_id",
+        "expected_exchange_commit",
+        "expected_wallet_commit",
+        "expected_executable_sha256",
+        "manifest_path",
+        "manifest_sha256",
+        "ca_der_path",
+        "ca_der_sha256",
+        "approved_disposable_root",
+        "expected_btcb2_checkpoint_height",
+        "expected_btcb2_chain_instance_id",
+        "expected_btc_chain_instance_id",
+        "wallet_rpc_port",
+        "wallet_p2p_port",
+        "disposable_operator_username",
+        "disposable_wallet_name",
+        "disposable_wallet_address"
+    ]
+
+    public static func isLowercaseHex(_ s: String, length: Int) -> Bool {
+        guard s.count == length else { return false }
+        return s.unicodeScalars.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    public static func verifyRegularOwnedFile(at url: URL, requireMode0600: Bool) throws {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else {
+            throw WalletLinkError.staleAuthorityRejected("Required file does not exist or cannot be stat'd: \(url.lastPathComponent)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw WalletLinkError.staleAuthorityRejected("Symlinks and non-regular files are rejected for H5 launch admission: \(url.lastPathComponent)")
+        }
+        guard st.st_uid == getuid() else {
+            throw WalletLinkError.staleAuthorityRejected("File must be owned by current local operator UID: \(url.lastPathComponent)")
+        }
+        if requireMode0600 {
+            let perms = st.st_mode & 0o777
+            guard perms == 0o600 else {
+                throw WalletLinkError.staleAuthorityRejected("Protected file must have strict 0600 permissions (got \(String(perms, radix: 8))): \(url.lastPathComponent)")
+            }
+        }
+    }
+
+    /// Ensures `rootURL` is a fresh, non-symlink, non-production directory under an approved disposable temp prefix.
+    public static func verifyAndPrepareFreshDisposableRoot(
+        _ rootURL: URL,
+        allowedTempBasePrefixes: [String]? = nil
+    ) throws -> URL {
+        let rawPath = rootURL.path
+        guard rawPath.hasPrefix("/"), !rawPath.contains("..") else {
+            throw WalletLinkError.staleAuthorityRejected("Disposable root must be an absolute normalized path without traversal.")
+        }
+        let lowered = rawPath.lowercased()
+        guard !lowered.contains("application support"), !lowered.contains("nodepocketbtcb2") else {
+            throw WalletLinkError.staleAuthorityRejected("Disposable root must NEVER touch production Application Support or NodePocketBTCB2 paths.")
+        }
+
+        // Check no component is a symlink for existing ancestors
+        let fm = FileManager.default
+        var probe = rootURL
+        while probe.path != "/" {
+            var st = stat()
+            if lstat(probe.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw WalletLinkError.staleAuthorityRejected("Symlink component rejected in disposable root path.")
+                }
+                break
+            }
+            probe = probe.deletingLastPathComponent()
+        }
+
+        let canonicalTempDir = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+        let prefixes = allowedTempBasePrefixes ?? ["/private/tmp/sentinel-h5-disposable/", canonicalTempDir.hasSuffix("/") ? canonicalTempDir : canonicalTempDir + "/"]
+        let parentResolved = rootURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+        let candidateCanonical = (parentResolved.hasSuffix("/") ? parentResolved : parentResolved + "/") + rootURL.lastPathComponent
+        guard prefixes.contains(where: { candidateCanonical.hasPrefix($0) }) else {
+            throw WalletLinkError.staleAuthorityRejected("Disposable root must reside strictly under an approved isolated disposable temp prefix.")
+        }
+
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: candidateCanonical, isDirectory: &isDir) {
+            var st = stat()
+            guard lstat(candidateCanonical, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+                throw WalletLinkError.staleAuthorityRejected("Existing disposable root must be an owned non-symlink directory.")
+            }
+            let existing = try fm.contentsOfDirectory(atPath: candidateCanonical)
+            guard existing.isEmpty else {
+                throw WalletLinkError.staleAuthorityRejected("Disposable root must be a fresh empty directory; refusing to reuse non-empty path.")
+            }
+        } else {
+            try fm.createDirectory(atPath: candidateCanonical, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        return URL(fileURLWithPath: candidateCanonical, isDirectory: true)
+    }
+
+    /// Atomically consumes a single-use `attemptId` using POSIX `O_CREAT | O_EXCL` BEFORE any network operation.
+    public static func consumeSingleAttemptAtomically(attemptId: String, ledgerDirectory: URL) throws {
+        guard !attemptId.isEmpty,
+              attemptId.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "-" || $0 == "_" }) else {
+            throw WalletLinkError.invalidChallengeField("H5 attempt_id contains invalid characters.")
+        }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: ledgerDirectory.path) {
+            try fm.createDirectory(at: ledgerDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        var dirStat = stat()
+        guard lstat(ledgerDirectory.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR, dirStat.st_uid == getuid() else {
+            throw WalletLinkError.staleAuthorityRejected("Attempt ledger directory must be an owned non-symlink directory.")
+        }
+        let markerPath = ledgerDirectory.appendingPathComponent("\(attemptId).consumed").path
+        let fd = open(markerPath, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        if fd < 0 {
+            if errno == EEXIST {
+                throw WalletLinkError.staleAuthorityRejected("Single-use H5 attempt '\(attemptId)' has already been consumed; replay denied fail-closed.")
+            }
+            throw WalletLinkError.staleAuthorityRejected("Failed to atomically record H5 attempt consumption (errno=\(errno)).")
+        }
+        let payload = "consumed_attempt=\(attemptId)\n"
+        _ = payload.withCString { write(fd, $0, strlen($0)) }
+        close(fd)
+    }
+
+    /// Full admission verification: validates protected local descriptor, verifies executable SHA-256,
+    /// verifies manifest + CA DER SHA-256 and exact schema/heights/anchors/ports, prepares fresh disposable root,
+    /// and atomically consumes the single attempt BEFORE returning a verified `H5SanitizedManifestContext`.
+    public static func admitAndConsumeSingleAttempt(
+        descriptorURL: URL,
+        executableURL: URL,
+        attemptLedgerDirectory: URL,
+        allowedTempBasePrefixes: [String]? = nil
+    ) throws -> (context: H5SanitizedManifestContext, disposableRoot: URL) {
+        try verifyRegularOwnedFile(at: descriptorURL, requireMode0600: true)
+        let rawDesc = try Data(contentsOf: descriptorURL)
+        let ast = try TradePreviewCanonicalJSON.parseStrict(from: rawDesc)
+        guard case .object(let members) = ast else {
+            throw WalletLinkError.malformedSchema("H5 local release descriptor must be a JSON object.")
+        }
+        let dict = Dictionary(uniqueKeysWithValues: members.map { ($0.key, $0.value) })
+        let actualKeys = Set(dict.keys)
+        guard actualKeys == allowedDescriptorKeys else {
+            throw WalletLinkError.malformedSchema("H5 local release descriptor keys must match exact strict allowlist (zero unknown or secret keys permitted).")
+        }
+
+        func reqStr(_ key: String) throws -> String {
+            guard case .string(let s) = dict[key], !s.isEmpty else {
+                throw WalletLinkError.malformedSchema("Missing or empty string '\(key)' in H5 local release descriptor.")
+            }
+            return s
+        }
+        func reqBool(_ key: String) throws -> Bool {
+            guard case .bool(let b) = dict[key] else {
+                throw WalletLinkError.malformedSchema("Missing bool '\(key)' in H5 local release descriptor.")
+            }
+            return b
+        }
+        func reqInt(_ key: String) throws -> Int {
+            guard case .integer(let n) = dict[key] else {
+                throw WalletLinkError.malformedSchema("Missing integer '\(key)' in H5 local release descriptor.")
+            }
+            return Int(n)
+        }
+
+        guard try reqStr("schema_version") == H5LocalReleaseDescriptor.requiredSchemaVersion else {
+            throw WalletLinkError.staleAuthorityRejected("Unsupported H5 local release descriptor schema_version.")
+        }
+        guard try reqBool("scm_readback_attested_by_operator") == true else {
+            throw WalletLinkError.unauthenticated("Trusted operator/launcher must explicitly attest independent canonical SCM readback of H3 PASS and Architect H5 release.")
+        }
+
+        let h3PassMsgId = try reqStr("h3_pass_msg_id")
+        let archReleaseMsgId = try reqStr("architect_release_msg_id")
+        guard h3PassMsgId.hasPrefix("MSG:"), h3PassMsgId.count > 8,
+              archReleaseMsgId.hasPrefix("MSG:"), archReleaseMsgId.count > 8,
+              h3PassMsgId != archReleaseMsgId else {
+            throw WalletLinkError.unauthenticated("Distinct canonical H3 PASS and Architect H5 release MSG IDs are required.")
+        }
+
+        let attemptId = try reqStr("attempt_id")
+        let expectedExchangeCommit = try reqStr("expected_exchange_commit").lowercased()
+        let expectedWalletCommit = try reqStr("expected_wallet_commit").lowercased()
+        let expectedExecSHA = try reqStr("expected_executable_sha256").lowercased()
+        guard isLowercaseHex(expectedExchangeCommit, length: 40),
+              isLowercaseHex(expectedWalletCommit, length: 40),
+              isLowercaseHex(expectedExecSHA, length: 64) else {
+            throw WalletLinkError.staleAuthorityRejected("Expected Exchange/Wallet commits (40-hex) and executable SHA-256 (64-hex) must be exact.")
+        }
+
+        // Verify actual running executable digest against descriptor's expected_executable_sha256
+        try verifyRegularOwnedFile(at: executableURL, requireMode0600: false)
+        let execBytes = try Data(contentsOf: executableURL)
+        let actualExecSHA = SHA256.hash(data: execBytes).map { String(format: "%02x", $0) }.joined()
+        guard actualExecSHA == expectedExecSHA else {
+            throw WalletLinkError.staleAuthorityRejected("Executable SHA-256 mismatch: expected \(expectedExecSHA), got \(actualExecSHA).")
+        }
+
+        let manifestURL = URL(fileURLWithPath: try reqStr("manifest_path"))
+        let caDERURL = URL(fileURLWithPath: try reqStr("ca_der_path"))
+        try verifyRegularOwnedFile(at: manifestURL, requireMode0600: false)
+        try verifyRegularOwnedFile(at: caDERURL, requireMode0600: false)
+
+        let expectedManifestSHA = try reqStr("manifest_sha256").lowercased()
+        let expectedCADERSHA = try reqStr("ca_der_sha256").lowercased()
+        let expectedHeight = try reqInt("expected_btcb2_checkpoint_height")
+        let expectedBTCB2Id = try reqStr("expected_btcb2_chain_instance_id").lowercased()
+        let expectedBTCId = try reqStr("expected_btc_chain_instance_id").lowercased()
+        let rpcPort = try reqInt("wallet_rpc_port")
+        let p2pPort = try reqInt("wallet_p2p_port")
+        let opUser = try reqStr("disposable_operator_username")
+        let walletName = try reqStr("disposable_wallet_name")
+        let walletAddr = try reqStr("disposable_wallet_address")
+
+        let baseCtx = try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: archReleaseMsgId,
+            expectedAttemptId: attemptId,
+            manifestURL: manifestURL,
+            expectedManifestSHA256Hex: expectedManifestSHA,
+            caDERURL: caDERURL,
+            expectedCADERSHA256Hex: expectedCADERSHA,
+            disposableOperatorUsername: opUser,
+            disposableWalletName: walletName,
+            disposableWalletAddress: walletAddr,
+            localKnotsRPCPort: rpcPort
+        )
+        guard baseCtx.btcb2CheckpointHeight == expectedHeight,
+              baseCtx.btcb2ChainInstanceId == expectedBTCB2Id,
+              baseCtx.btcChainInstanceId == expectedBTCId else {
+            throw WalletLinkError.chainInstanceMismatch(
+                expected: "height=\(expectedHeight) btcb2=\(expectedBTCB2Id) btc=\(expectedBTCId)",
+                actual: "height=\(baseCtx.btcb2CheckpointHeight) btcb2=\(baseCtx.btcb2ChainInstanceId) btc=\(baseCtx.btcChainInstanceId)"
+            )
+        }
+
+        let boundContext = try H5SanitizedManifestContext(
+            architectH5ReleaseMsgId: archReleaseMsgId,
+            h3PassMsgId: h3PassMsgId,
+            expectedExchangeCommit: expectedExchangeCommit,
+            expectedWalletCommit: expectedWalletCommit,
+            attemptId: attemptId,
+            trustedHTTPSOrigin: baseCtx.trustedHTTPSOrigin,
+            pinnedTestCADER: baseCtx.pinnedTestCADER,
+            btcb2CheckpointHeight: baseCtx.btcb2CheckpointHeight,
+            btcb2ChainInstanceId: baseCtx.btcb2ChainInstanceId,
+            btcChainInstanceId: baseCtx.btcChainInstanceId,
+            disposableOperatorUsername: opUser,
+            disposableWalletName: walletName,
+            disposableWalletAddress: walletAddr,
+            localKnotsRPCPort: rpcPort,
+            localKnotsP2PPort: p2pPort
+        )
+
+        let freshRoot = try verifyAndPrepareFreshDisposableRoot(
+            URL(fileURLWithPath: try reqStr("approved_disposable_root")),
+            allowedTempBasePrefixes: allowedTempBasePrefixes
+        )
+
+        // Atomically consume the single attempt BEFORE any network operation can occur.
+        try consumeSingleAttemptAtomically(attemptId: attemptId, ledgerDirectory: attemptLedgerDirectory)
+
+        return (boundContext, freshRoot)
+    }
+}
+
+/// Protected local RPC credential file loader (`0600` regular non-symlink file, `user:pass` format such as Knots `.cookie`).
+/// Avoids passing RPC credentials in process environment variables and never logs secrets.
+public enum H5RPCCredentialLoader {
+    public static func loadFromProtectedFile(at url: URL) throws -> (user: String, password: String) {
+        try H5LaunchAdmissionGate.verifyRegularOwnedFile(at: url, requireMode0600: true)
+        let raw = try String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sep = raw.firstIndex(of: ":") else {
+            throw WalletLinkError.unauthenticated("Protected RPC credential file must use 'user:password' format.")
+        }
+        let user = String(raw[..<sep])
+        let pass = String(raw[raw.index(after: sep)...])
+        guard !user.isEmpty, !pass.isEmpty else {
+            throw WalletLinkError.unauthenticated("Protected RPC credential file contains empty user or password.")
+        }
+        return (user, pass)
     }
 }
 
