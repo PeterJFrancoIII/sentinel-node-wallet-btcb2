@@ -45,7 +45,10 @@ public enum TradePreviewError: Error, LocalizedError, Sendable, Equatable {
     case expired
     case digestMismatch(expected: String, computed: String)
     case economicPolicyViolation(String)
+    case requestIdMismatch(expected: String, actual: String)
     case idempotencyConflict(requestId: String)
+    case expiredRequestIdReuseForbidden(requestId: String)
+    case cacheCapacityExceeded(maxEntries: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -66,7 +69,10 @@ public enum TradePreviewError: Error, LocalizedError, Sendable, Equatable {
         case .expired: return "Trade preview has expired."
         case .digestMismatch(let exp, let comp): return "Canonical intent_sha256 mismatch: expected \(exp), computed \(comp)"
         case .economicPolicyViolation(let m): return "Canonical HTLC intent economic/policy violation: \(m)"
+        case .requestIdMismatch(let exp, let act): return "Response request_id mismatch: expected \(exp), got \(act)"
         case .idempotencyConflict(let id): return "Conflicting trade-preview envelope for existing request_id: \(id)"
+        case .expiredRequestIdReuseForbidden(let id): return "Expired trade-preview request_id cannot be resurrected within pairing lifetime: \(id)"
+        case .cacheCapacityExceeded(let max): return "Trade-preview idempotency cache capacity (\(max)) exceeded; failing closed without evicting active identities."
         }
     }
 }
@@ -680,8 +686,9 @@ public struct TradePreviewEnvelopeV1: Codable, Sendable, Equatable {
         try intent.validateEconomicPolicy()
     }
 
-    /// Maps a validated read-only `TradePreviewEnvelopeV1` into the non-authoritative SwiftUI display model.
-    public func toDisplayModel() -> TradePreviewDisplayModel {
+    /// Internal-only mapping to `TradePreviewDisplayModel`. Callers MUST construct UI display models
+    /// exclusively through `ValidatedTradePreview` after full context, digest, economic, expiry, and idempotency validation.
+    internal func toDisplayModel() -> TradePreviewDisplayModel {
         TradePreviewDisplayModel(
             requestId: requestId,
             pairingId: pairingId,
@@ -726,9 +733,84 @@ public struct WalletLinkTradePreviewRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// Scoped full-envelope idempotency cache with bounded capacity and TTL pruning (`INT-03R`).
-/// Keyed by `(origin, pairing_id, account_ref, request_id)` -> `(fullEnvelopeSHA256, expiresAtMs)`.
-/// Any altered envelope field (expiry, role, disclosure, chain anchor, intent, etc.) conflicts fail-closed.
+/// Sealed validated-only wrapper (`INT-03JW` W1).
+/// Can ONLY be constructed after strict raw-bytes decoding, explicit `request_id` binding,
+/// independent trusted session/manifest/role/context validation, canonical digest verification,
+/// Candidate B / Policy V1 economic checks, `now < expiry`, and scoped full-envelope idempotency.
+/// NOTE: `expectedBTCChainInstanceId` is a manifest reference binding ONLY — never a proof of BTC consensus.
+public struct ValidatedTradePreview: Sendable, Equatable {
+    public let envelope: TradePreviewEnvelopeV1
+    public let canonicalIntentJSON: String
+    public let computedIntentSHA256: String
+    public let fullEnvelopeSHA256: String
+    public let idempotencyOutcome: TradePreviewIdempotencyCache.Outcome
+    public let displayModel: TradePreviewDisplayModel
+
+    internal init(
+        envelope: TradePreviewEnvelopeV1,
+        canonicalIntentJSON: String,
+        computedIntentSHA256: String,
+        fullEnvelopeSHA256: String,
+        idempotencyOutcome: TradePreviewIdempotencyCache.Outcome
+    ) {
+        self.envelope = envelope
+        self.canonicalIntentJSON = canonicalIntentJSON
+        self.computedIntentSHA256 = computedIntentSHA256
+        self.fullEnvelopeSHA256 = fullEnvelopeSHA256
+        self.idempotencyOutcome = idempotencyOutcome
+        self.displayModel = envelope.toDisplayModel()
+    }
+
+    public static func decodeAndValidate(
+        rawData: Data,
+        expectedRequestId: String,
+        expectedOrigin: String,
+        expectedPairingId: String,
+        expectedAccountRef: String,
+        expectedRole: TradePreviewParticipantRole,
+        expectedBTCB2ChainInstanceId: String,
+        expectedBTCChainInstanceId: String? = nil,
+        idempotencyCache: TradePreviewIdempotencyCache,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) throws -> ValidatedTradePreview {
+        let (envelope, canonicalIntent, computedDigest, fullEnvDigest) = try TradePreviewEnvelopeV1.decodeStrict(from: rawData)
+        guard envelope.requestId == expectedRequestId else {
+            throw TradePreviewError.requestIdMismatch(expected: expectedRequestId, actual: envelope.requestId)
+        }
+        try envelope.validate(
+            expectedOrigin: expectedOrigin,
+            expectedPairingId: expectedPairingId,
+            expectedAccountRef: expectedAccountRef,
+            expectedRole: expectedRole,
+            expectedBTCB2ChainInstanceId: expectedBTCB2ChainInstanceId,
+            expectedBTCChainInstanceId: expectedBTCChainInstanceId,
+            computedIntentSHA256: computedDigest,
+            nowMs: nowMs
+        )
+        let outcome = try idempotencyCache.recordOrVerify(
+            origin: expectedOrigin,
+            pairingId: expectedPairingId,
+            accountRef: expectedAccountRef,
+            requestId: expectedRequestId,
+            fullEnvelopeSHA256: fullEnvDigest,
+            expiresAtMs: envelope.expiresAtMs,
+            nowMs: nowMs
+        )
+        return ValidatedTradePreview(
+            envelope: envelope,
+            canonicalIntentJSON: canonicalIntent,
+            computedIntentSHA256: computedDigest,
+            fullEnvelopeSHA256: fullEnvDigest,
+            idempotencyOutcome: outcome
+        )
+    }
+}
+
+/// Scoped full-envelope idempotency cache with fail-closed bounded lifecycle (`INT-03JW` W1).
+/// - Keyed by `(origin, pairing_id, account_ref, request_id)` -> `(fullEnvelopeSHA256, expiresAtMs)`.
+/// - NEVER evicts unexpired identities when full (fails closed with `.cacheCapacityExceeded`).
+/// - NEVER resurrects an expired `request_id` within the same pairing lifetime (fails closed with `.expiredRequestIdReuseForbidden`).
+/// - Any altered envelope field for an active `request_id` conflicts fail-closed (`.idempotencyConflict`).
 public final class TradePreviewIdempotencyCache: @unchecked Sendable {
     public enum Outcome: Equatable, Sendable {
         case acceptedNew
@@ -764,27 +846,40 @@ public final class TradePreviewIdempotencyCache: @unchecked Sendable {
         expiresAtMs: Int64,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
     ) throws -> Outcome {
-        guard nowMs < expiresAtMs else {
-            throw TradePreviewError.expired
-        }
         lock.lock()
         defer { lock.unlock() }
 
-        // Prune expired entries first (bounded state, no stale authority).
-        entries = entries.filter { $0.value.expiresAtMs > nowMs }
-
         let key = ScopeKey(origin: origin, pairingId: pairingId, accountRef: accountRef, requestId: requestId)
         if let existing = entries[key] {
+            // Never resurrect an expired request_id within the same pairing lifetime!
+            guard nowMs < existing.expiresAtMs else {
+                throw TradePreviewError.expiredRequestIdReuseForbidden(requestId: requestId)
+            }
             if existing.fullEnvelopeSHA256 == fullEnvelopeSHA256 {
+                guard nowMs < expiresAtMs else {
+                    throw TradePreviewError.expired
+                }
                 return .idempotentDuplicate
             }
             throw TradePreviewError.idempotencyConflict(requestId: requestId)
         }
-        if entries.count >= maxEntries, let oldest = entries.min(by: { $0.value.expiresAtMs < $1.value.expiresAtMs })?.key {
-            entries.removeValue(forKey: oldest)
+
+        guard nowMs < expiresAtMs else {
+            throw TradePreviewError.expired
+        }
+        // Fail closed when full: never evict unexpired or tombstoned identities within pairing lifetime.
+        guard entries.count < maxEntries else {
+            throw TradePreviewError.cacheCapacityExceeded(maxEntries: maxEntries)
         }
         entries[key] = Entry(fullEnvelopeSHA256: fullEnvelopeSHA256, expiresAtMs: expiresAtMs)
         return .acceptedNew
+    }
+
+    /// Releases entries only when a pairing itself is explicitly retired/revoked.
+    public func clearPairing(pairingId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries = entries.filter { $0.key.pairingId != pairingId }
     }
 }
 

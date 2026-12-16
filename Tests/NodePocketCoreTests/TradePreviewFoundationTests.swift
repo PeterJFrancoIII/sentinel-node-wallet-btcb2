@@ -274,5 +274,118 @@ final class TradePreviewFoundationTests: XCTestCase {
         let dict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(req)) as? [String: Any]
         XCTAssertEqual(Set(dict.map { Array($0.keys) } ?? []), Set(["protocol", "pairing_id", "request_id"]))
         XCTAssertEqual(dict?["protocol"] as? String, "sentinel-wallet-link/v1")
+
+        // Expired request_id CANNOT be resurrected within the same pairing lifetime
+        XCTAssertThrowsError(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_1", fullEnvelopeSHA256: fullDigest2, expiresAtMs: exp + 99_000, nowMs: exp + 1
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .expiredRequestIdReuseForbidden(requestId: "req_1"))
+        }
+
+        // Bounded capacity fails closed WITHOUT evicting unexpired identities
+        XCTAssertEqual(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_2", fullEnvelopeSHA256: fullDigest2, expiresAtMs: exp + 50_000, nowMs: now
+        ), .acceptedNew)
+        XCTAssertThrowsError(try cache.recordOrVerify(
+            origin: "https://localhost:18443", pairingId: "pair_1", accountRef: "acct_1",
+            requestId: "req_3", fullEnvelopeSHA256: fullDigest2, expiresAtMs: exp + 60_000, nowMs: now
+        )) { err in
+            XCTAssertEqual(err as? TradePreviewError, .cacheCapacityExceeded(maxEntries: 2))
+        }
+    }
+
+    func testClientFetchTradePreviewEnforcesValidatedOnlyBoundaryRequestIdAndContextBinding() async throws {
+        final class StubPreviewProtocol: URLProtocol {
+            nonisolated(unsafe) static var responseData: Data = Data()
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Self.responseData)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubPreviewProtocol.self]
+        let origin = "https://localhost:18443"
+        let client = try WalletLinkClient(trustedOrigins: [origin], urlSession: URLSession(configuration: cfg))
+        let cache = TradePreviewIdempotencyCache(maxEntries: 8)
+        let now: Int64 = 1_765_700_200_000
+        StubPreviewProtocol.responseData = Data(Self.goldenEnvelopeJSON.utf8)
+
+        // 1. Valid fetch returns ValidatedTradePreview + displayModel
+        let validated = try await client.fetchTradePreview(
+            origin: origin,
+            pairingId: "pair_int03_synth_0001",
+            requestId: "req_int03_preview_0001",
+            deviceCredential: "cred_123",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            expectedBTCChainInstanceId: Self.btcAnchor,
+            idempotencyCache: cache,
+            nowMs: now
+        )
+        XCTAssertEqual(validated.idempotencyOutcome, .acceptedNew)
+        XCTAssertEqual(validated.displayModel.btcb2AmountSats, 50_000_000)
+        XCTAssertFalse(validated.displayModel.canSignOrBroadcast)
+
+        // Exact repeat returns .idempotentDuplicate
+        let repeated = try await client.fetchTradePreview(
+            origin: origin,
+            pairingId: "pair_int03_synth_0001",
+            requestId: "req_int03_preview_0001",
+            deviceCredential: "cred_123",
+            expectedAccountRef: "acctref_maker_synth_0001",
+            expectedRole: .maker,
+            expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+            expectedBTCChainInstanceId: Self.btcAnchor,
+            idempotencyCache: cache,
+            nowMs: now
+        )
+        XCTAssertEqual(repeated.idempotencyOutcome, .idempotentDuplicate)
+
+        // 2. Wrong response request_id rejected fail-closed (no ValidatedTradePreview constructed)
+        do {
+            _ = try await client.fetchTradePreview(
+                origin: origin,
+                pairingId: "pair_int03_synth_0001",
+                requestId: "req_different_local_id",
+                deviceCredential: "cred_123",
+                expectedAccountRef: "acctref_maker_synth_0001",
+                expectedRole: .maker,
+                expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+                expectedBTCChainInstanceId: Self.btcAnchor,
+                idempotencyCache: cache,
+                nowMs: now
+            )
+            XCTFail("Expected requestIdMismatch")
+        } catch let err as TradePreviewError {
+            XCTAssertEqual(err, .requestIdMismatch(expected: "req_different_local_id", actual: "req_int03_preview_0001"))
+        }
+
+        // 3. Context substitution (wrong expectedAccountRef) rejected fail-closed
+        do {
+            _ = try await client.fetchTradePreview(
+                origin: origin,
+                pairingId: "pair_int03_synth_0001",
+                requestId: "req_int03_preview_0001",
+                deviceCredential: "cred_123",
+                expectedAccountRef: "acctref_other_victim",
+                expectedRole: .maker,
+                expectedBTCB2ChainInstanceId: Self.btcb2Anchor,
+                expectedBTCChainInstanceId: Self.btcAnchor,
+                idempotencyCache: cache,
+                nowMs: now
+            )
+            XCTFail("Expected accountMismatch")
+        } catch let err as TradePreviewError {
+            XCTAssertEqual(err, .accountMismatch(expected: "acctref_other_victim", actual: "acctref_maker_synth_0001"))
+        }
     }
 }

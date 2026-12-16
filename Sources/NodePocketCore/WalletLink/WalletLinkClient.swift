@@ -370,23 +370,43 @@ public final class WalletLinkClient: @unchecked Sendable {
         return response
     }
 
-    /// Fetches a read-only, non-authoritative synthetic regtest trade-preview envelope via
-    /// `POST /api/v1/wallet-link/trade-preview` (`INT-03R`) using exact 3-field request
+    /// Fetches and fully validates a read-only, non-authoritative synthetic regtest trade-preview envelope via
+    /// `POST /api/v1/wallet-link/trade-preview` (`INT-03JW` W1) using exact 3-field request
     /// (`protocol`, `pairing_id`, `request_id`) and wallet bearer credential only.
+    /// Enforces response `request_id` binding, independent trusted session/manifest/role/context validation,
+    /// canonical digest, Candidate B economic policy, `now < expiry`, and scoped full-envelope idempotency
+    /// BEFORE constructing any `TradePreviewDisplayModel`.
     public func fetchTradePreview(
         origin: String,
         pairingId: String,
         requestId: String,
-        deviceCredential: String
-    ) async throws -> (envelope: TradePreviewEnvelopeV1, canonicalIntentJSON: String, computedIntentSHA256: String, fullEnvelopeSHA256: String) {
-        let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/trade-preview")
+        deviceCredential: String,
+        expectedAccountRef: String,
+        expectedRole: TradePreviewParticipantRole,
+        expectedBTCB2ChainInstanceId: String,
+        expectedBTCChainInstanceId: String? = nil,
+        idempotencyCache: TradePreviewIdempotencyCache,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) async throws -> ValidatedTradePreview {
+        let (normOrigin, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/trade-preview")
         let req = WalletLinkTradePreviewRequest(
             protocolId: TradePreviewConstants.protocolId,
             pairingId: pairingId,
             requestId: requestId
         )
         let data = try await postJSON(url: url, body: req, deviceCredential: deviceCredential)
-        return try TradePreviewEnvelopeV1.decodeStrict(from: data)
+        return try ValidatedTradePreview.decodeAndValidate(
+            rawData: data,
+            expectedRequestId: requestId,
+            expectedOrigin: normOrigin,
+            expectedPairingId: pairingId,
+            expectedAccountRef: expectedAccountRef,
+            expectedRole: expectedRole,
+            expectedBTCB2ChainInstanceId: expectedBTCB2ChainInstanceId,
+            expectedBTCChainInstanceId: expectedBTCChainInstanceId,
+            idempotencyCache: idempotencyCache,
+            nowMs: nowMs
+        )
     }
 
     private func postJSON<Body: Encodable>(
