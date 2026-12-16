@@ -7,15 +7,25 @@ import SentinelExchangeWalletIntegration
 /// - Explicitly labels the BTC leg as requiring an independent supported BTC wallet with BTC verification unavailable.
 /// - Contains ZERO signing buttons, ZERO transaction creation/broadcast controls, and ZERO spend/custody authority.
 public struct TradePreviewSheetView: View {
-    public let preview: TradePreviewDisplayModel
+    public let validatedPreview: ValidatedTradePreview
+    public var preview: TradePreviewDisplayModel { validatedPreview.displayModel }
+    public let fixtureClockNotice: String?
     @Environment(\.dismiss) private var dismiss
 
-    public init(preview: TradePreviewDisplayModel) {
-        self.preview = preview
+    /// Strictly sealed to `ValidatedTradePreview` (unforgeable — cannot be constructed from raw/hardcoded fields).
+    public init(validatedPreview: ValidatedTradePreview, fixtureClockNotice: String? = nil) {
+        self.validatedPreview = validatedPreview
+        self.fixtureClockNotice = fixtureClockNotice
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let fixtureClockNotice {
+                Text(fixtureClockNotice)
+                    .font(.caption2)
+                    .bold()
+                    .foregroundColor(.red)
+            }
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Synthetic Trade Intent Preview (Read-Only)")

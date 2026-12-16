@@ -113,6 +113,7 @@ public enum WalletLinkError: Error, LocalizedError, Sendable, Equatable {
     case httpError(statusCode: Int, message: String)
     case storageError(String)
     case activationURLRejected(String)
+    case walletRelockFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -144,6 +145,7 @@ public enum WalletLinkError: Error, LocalizedError, Sendable, Equatable {
         case .httpError(let code, let msg): return "Exchange returned HTTP \(code): \(msg)"
         case .storageError(let msg): return "Protected wallet-link storage error: \(msg)"
         case .activationURLRejected(let msg): return "Activation URL rejected: \(msg)"
+        case .walletRelockFailed(let msg): return "Wallet relock failed after ownership proof signing (failing closed): \(msg)"
         }
     }
 }

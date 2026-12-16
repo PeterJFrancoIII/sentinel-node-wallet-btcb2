@@ -911,7 +911,8 @@ public struct TradePreviewDisplayModel: Sendable, Equatable {
     public let btcVerificationAvailable: Bool = false
     public let canSignOrBroadcast: Bool = false
 
-    public init(
+    /// Sealed `internal` initializer: only `ValidatedTradePreview.decodeAndValidate(...)` can construct a display model.
+    internal init(
         requestId: String,
         pairingId: String,
         accountRef: String,
