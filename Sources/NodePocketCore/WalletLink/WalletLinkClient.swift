@@ -168,19 +168,42 @@ public final class WalletLinkClient: @unchecked Sendable {
         request: WalletLinkStartRequest,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
     ) async throws -> WalletLinkStartResponse {
+        guard request.protocolId == WalletLinkConstants.protocolId else {
+            throw WalletLinkError.invalidChallengeField("Start request protocol must equal \(WalletLinkConstants.protocolId)")
+        }
         guard WalletLinkConstants.isValidChainInstanceId(request.chainInstanceId) else {
             throw WalletLinkError.chainInstanceMismatch(
-                expected: "64-lowercase-hex checkpoint block hash",
+                expected: "64-lowercase-hex non-genesis checkpoint block hash",
                 actual: request.chainInstanceId
             )
         }
         let (normOrigin, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/start")
         let data = try await postJSON(url: url, body: request, deviceCredential: nil)
+        guard let rawText = String(data: data, encoding: .utf8) else {
+            throw WalletLinkError.malformedSchema("Start response is not valid UTF-8")
+        }
+        _ = try WalletLinkCanonicalJSON.scanTopLevelObjectKeysRejectingDuplicates(rawText)
+
         let response: WalletLinkStartResponse
         do {
             response = try JSONDecoder().decode(WalletLinkStartResponse.self, from: data)
         } catch {
             throw WalletLinkError.malformedSchema("Invalid start response: \(error.localizedDescription)")
+        }
+        guard response.protocolId == WalletLinkConstants.protocolId else {
+            throw WalletLinkError.malformedSchema("Start response protocol mismatch: \(response.protocolId)")
+        }
+        guard response.chainId == request.chainId else {
+            throw WalletLinkError.chainMismatch(expected: request.chainId, actual: response.chainId)
+        }
+        guard response.network == request.network else {
+            throw WalletLinkError.networkMismatch(expected: request.network, actual: response.network)
+        }
+        guard response.chainInstanceId == request.chainInstanceId else {
+            throw WalletLinkError.chainInstanceMismatch(expected: request.chainInstanceId, actual: response.chainInstanceId)
+        }
+        guard response.status == .pending else {
+            throw WalletLinkError.staleAuthorityRejected("Start response status must be 'pending', got '\(response.status.rawValue)'")
         }
         guard !response.pairingId.isEmpty,
               !response.deviceCredential.isEmpty,
@@ -204,20 +227,22 @@ public final class WalletLinkClient: @unchecked Sendable {
     public func pollStatus(
         origin: String,
         pairingId: String,
-        deviceCredential: String
+        deviceCredential: String,
+        allowRatifiedGate: Bool = false
     ) async throws -> WalletLinkStatusResponse {
         let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/status")
-        let data = try await postJSON(url: url, body: WalletLinkStatusRequest(pairingId: pairingId), deviceCredential: deviceCredential)
+        let data = try await postJSON(
+            url: url,
+            body: WalletLinkStatusRequest(protocolId: WalletLinkConstants.protocolId, pairingId: pairingId),
+            deviceCredential: deviceCredential
+        )
 
-        // If a challenge object is present, enforce strict duplicate/unknown key validation on its exact JSON slice.
-        if let rootObj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-           let challengeObj = rootObj["challenge"], !(challengeObj is NSNull) {
-            let challengeData = try JSONSerialization.data(withJSONObject: challengeObj, options: [])
-            _ = try WalletLinkCanonicalJSON.decodeStrictChallenge(from: challengeData)
+        // Validate ORIGINAL raw UTF-8 response bytes for duplicate keys at ALL nesting levels BEFORE decoding.
+        guard let rawText = String(data: data, encoding: .utf8) else {
+            throw WalletLinkError.malformedSchema("Status response is not valid UTF-8")
         }
-        // Also scan the full raw JSON for any duplicate keys anywhere.
-        if let rawText = String(data: data, encoding: .utf8) {
-            _ = try WalletLinkCanonicalJSON.scanTopLevelObjectKeysRejectingDuplicates(rawText)
+        if let rawChallengeSlice = try WalletLinkCanonicalJSON.extractRawNestedObjectSlice(from: rawText, key: "challenge") {
+            _ = try WalletLinkCanonicalJSON.decodeStrictChallenge(from: Data(rawChallengeSlice.utf8))
         }
 
         let response: WalletLinkStatusResponse
@@ -226,13 +251,25 @@ public final class WalletLinkClient: @unchecked Sendable {
         } catch {
             throw WalletLinkError.malformedSchema("Invalid status response: \(error.localizedDescription)")
         }
+        guard response.protocolId == WalletLinkConstants.protocolId else {
+            throw WalletLinkError.malformedSchema("Status response protocol mismatch: \(response.protocolId)")
+        }
         guard response.pairingId == pairingId else {
             throw WalletLinkError.malformedSchema("Status response pairing_id mismatch")
         }
-        // Reject stale/inconsistent authority on terminal states.
-        if (response.state == .revoked || response.state == .expired || response.state == .denied),
-           response.verificationStatus == .verified {
-            throw WalletLinkError.staleAuthorityRejected("Terminal pairing state '\(response.state.rawValue)' cannot report VERIFIED status.")
+        // Fail closed on inconsistent authority or premature gate promotion.
+        if !allowRatifiedGate {
+            if response.tradingEnabled || response.proofProfileRatified || response.status == .verified {
+                throw WalletLinkError.staleAuthorityRejected(
+                    "Unratified prototype cannot report trading_enabled=true, proof_profile_ratified=true, or status=verified."
+                )
+            }
+        }
+        if (response.status == .revoked || response.status == .expired || response.status == .denied),
+           (response.tradingEnabled || response.challenge != nil) {
+            throw WalletLinkError.staleAuthorityRejected(
+                "Terminal pairing status '\(response.status.rawValue)' cannot carry active trading authority or challenge."
+            )
         }
         // Never accept an opaque signing_message without a typed challenge, and verify byte-for-byte if present.
         if let challenge = response.challenge {
@@ -246,7 +283,8 @@ public final class WalletLinkClient: @unchecked Sendable {
     public func submitProof(
         origin: String,
         request: WalletLinkProofRequest,
-        deviceCredential: String
+        deviceCredential: String,
+        allowRatifiedGate: Bool = false
     ) async throws -> WalletLinkProofResponse {
         guard request.protocolId == WalletLinkConstants.protocolId else {
             throw WalletLinkError.invalidChallengeField("Proof request protocol must equal \(WalletLinkConstants.protocolId)")
@@ -258,6 +296,11 @@ public final class WalletLinkClient: @unchecked Sendable {
 
         let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/proof")
         let data = try await postJSON(url: url, body: request, deviceCredential: deviceCredential)
+        guard let rawText = String(data: data, encoding: .utf8) else {
+            throw WalletLinkError.malformedSchema("Proof response is not valid UTF-8")
+        }
+        _ = try WalletLinkCanonicalJSON.scanTopLevelObjectKeysRejectingDuplicates(rawText)
+
         let response: WalletLinkProofResponse
         do {
             response = try JSONDecoder().decode(WalletLinkProofResponse.self, from: data)
@@ -267,9 +310,27 @@ public final class WalletLinkClient: @unchecked Sendable {
         guard response.pairingId == request.pairingId && response.requestId == request.requestId else {
             throw WalletLinkError.malformedSchema("Proof response pairing_id/request_id mismatch")
         }
-        if (response.state == .revoked || response.state == .expired || response.state == .denied),
-           (response.verified || response.verificationStatus == .verified) {
-            throw WalletLinkError.staleAuthorityRejected("Terminal pairing state '\(response.state.rawValue)' cannot report active/verified authority.")
+        guard response.address == request.address && response.sigScheme == request.sigScheme && response.proofB64 == request.proofB64 else {
+            throw WalletLinkError.malformedSchema("Proof response address/sig_scheme/proof_b64 mismatch")
+        }
+        guard !response.gateStatus.isEmpty else {
+            throw WalletLinkError.malformedSchema("Proof response missing gate_status")
+        }
+        if !allowRatifiedGate {
+            if response.verified || response.tradingEnabled || response.status == .verified {
+                throw WalletLinkError.staleAuthorityRejected(
+                    "Unratified prototype cannot report verified=true, trading_enabled=true, or status=verified."
+                )
+            }
+            guard response.gateStatus == "UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE" else {
+                throw WalletLinkError.staleAuthorityRejected(
+                    "Unexpected gate_status while proof profile gate is closed: \(response.gateStatus)"
+                )
+            }
+        }
+        if (response.status == .revoked || response.status == .expired || response.status == .denied),
+           (response.verified || response.tradingEnabled) {
+            throw WalletLinkError.staleAuthorityRejected("Terminal pairing status '\(response.status.rawValue)' cannot report active/verified authority.")
         }
         return response
     }
@@ -283,14 +344,30 @@ public final class WalletLinkClient: @unchecked Sendable {
         let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/revoke")
         let data = try await postJSON(
             url: url,
-            body: WalletLinkRevokeRequest(pairingId: pairingId, reason: reason),
+            body: WalletLinkRevokeRequest(protocolId: WalletLinkConstants.protocolId, pairingId: pairingId, reason: reason),
             deviceCredential: deviceCredential
         )
+        guard let rawText = String(data: data, encoding: .utf8) else {
+            throw WalletLinkError.malformedSchema("Revoke response is not valid UTF-8")
+        }
+        _ = try WalletLinkCanonicalJSON.scanTopLevelObjectKeysRejectingDuplicates(rawText)
+
+        let response: WalletLinkRevokeResponse
         do {
-            return try JSONDecoder().decode(WalletLinkRevokeResponse.self, from: data)
+            response = try JSONDecoder().decode(WalletLinkRevokeResponse.self, from: data)
         } catch {
             throw WalletLinkError.malformedSchema("Invalid revoke response: \(error.localizedDescription)")
         }
+        guard response.protocolId == WalletLinkConstants.protocolId else {
+            throw WalletLinkError.malformedSchema("Revoke response protocol mismatch: \(response.protocolId)")
+        }
+        guard response.pairingId == pairingId else {
+            throw WalletLinkError.malformedSchema("Revoke response pairing_id mismatch: expected \(pairingId), got \(response.pairingId)")
+        }
+        guard response.status == .revoked else {
+            throw WalletLinkError.staleAuthorityRejected("Revoke response status must be 'revoked', got '\(response.status.rawValue)'")
+        }
+        return response
     }
 
     private func postJSON<Body: Encodable>(

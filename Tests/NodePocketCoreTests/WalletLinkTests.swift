@@ -122,6 +122,9 @@ final class WalletLinkTests: XCTestCase {
         XCTAssertThrowsError(try WalletLinkChainCheckpoint(checkpointHeight: 0, chainInstanceId: Self.sampleCheckpointHash))
         // Negative height rejected
         XCTAssertThrowsError(try WalletLinkChainCheckpoint(checkpointHeight: -1, chainInstanceId: Self.sampleCheckpointHash))
+        // Shared regtest genesis hash explicitly rejected even at height > 0
+        XCTAssertFalse(WalletLinkConstants.isValidChainInstanceId(WalletLinkConstants.canonicalRegtestGenesisHash))
+        XCTAssertThrowsError(try WalletLinkChainCheckpoint(checkpointHeight: 1, chainInstanceId: WalletLinkConstants.canonicalRegtestGenesisHash))
         // Fallback label rejected
         XCTAssertThrowsError(try WalletLinkChainCheckpoint(checkpointHeight: 1, chainInstanceId: "btcb2-regtest-local"))
         // Genesis-prefixed string rejected
@@ -211,7 +214,7 @@ final class WalletLinkTests: XCTestCase {
                 origin: "https://exchange.sentineldefensetechnologies.co.za",
                 request: WalletLinkStartRequest(
                     chainInstanceId: "btcb2-regtest-local",
-                    address: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"
+                    walletAddress: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"
                 )
             )
             XCTFail("Expected chainInstanceMismatch rejection")
@@ -226,7 +229,7 @@ final class WalletLinkTests: XCTestCase {
                 origin: "https://evil.example.com",
                 request: WalletLinkStartRequest(
                     chainInstanceId: Self.sampleCheckpointHash,
-                    address: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"
+                    walletAddress: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"
                 )
             )
             XCTFail("Expected untrustedOrigin rejection")
@@ -545,7 +548,7 @@ final class WalletLinkTests: XCTestCase {
         do {
             _ = try await client.startPairing(
                 origin: origin,
-                request: WalletLinkStartRequest(chainInstanceId: Self.sampleCheckpointHash, address: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"),
+                request: WalletLinkStartRequest(chainInstanceId: Self.sampleCheckpointHash, walletAddress: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"),
                 nowMs: 1_765_000_000_000
             )
             XCTFail("Expected redirectRejected")
@@ -556,7 +559,7 @@ final class WalletLinkTests: XCTestCase {
         // 2. Oversized pending TTL (>300s) rejected fail-closed
         StubURLProtocol.handler = { req in
             let payload = """
-            {"pairing_id":"p1","device_credential":"cred_secret_123","verification_code":"1234-5678","expires_at_ms":1765000400000,"verification_origin":"\(origin)"}
+            {"protocol":"sentinel-wallet-link/v1","pairing_id":"p1","device_credential":"cred_secret_123","verification_code":"1234-5678","expires_at_ms":1765000400000,"verification_origin":"\(origin)","chain_id":"BTCB2","network":"regtest","chain_instance_id":"\(Self.sampleCheckpointHash)","status":"pending"}
             """
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data(payload.utf8))
@@ -564,7 +567,7 @@ final class WalletLinkTests: XCTestCase {
         do {
             _ = try await client.startPairing(
                 origin: origin,
-                request: WalletLinkStartRequest(chainInstanceId: Self.sampleCheckpointHash, address: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"),
+                request: WalletLinkStartRequest(chainInstanceId: Self.sampleCheckpointHash, walletAddress: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"),
                 nowMs: 1_765_000_000_000
             )
             XCTFail("Expected pendingTTLExceeded")
@@ -572,29 +575,66 @@ final class WalletLinkTests: XCTestCase {
             guard case .pendingTTLExceeded = err else { return XCTFail("Expected pendingTTLExceeded, got \(err)") }
         }
 
-        // 3. Status sends Authorization: Bearer <cred> (no URL token) and decodes valid response
+        // 3. Status sends protocol + Authorization: Bearer <cred> (no URL token) and decodes exact Exchange response shape (`status`, not `state`)
         var capturedAuthHeader: String?
         var capturedQuery: String?
+        var capturedStatusBody: [String: Any]?
         StubURLProtocol.handler = { req in
             capturedAuthHeader = req.value(forHTTPHeaderField: "Authorization")
             capturedQuery = req.url?.query
+            if let bodyData = req.httpBody ?? req.httpBodyStream.map({ stream in
+                stream.open()
+                defer { stream.close() }
+                var d = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n > 0 { d.append(buf, count: n) } else { break }
+                }
+                return d
+            }) {
+                capturedStatusBody = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+            }
             let payload = """
-            {"pairing_id":"p1","state":"pending","expires_at_ms":1765000100000}
+            {"protocol":"sentinel-wallet-link/v1","pairing_id":"p1","status":"pending","trading_enabled":false,"proof_profile_ratified":false,"challenge":null,"signing_message":null}
             """
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data(payload.utf8))
         }
         let status = try await client.pollStatus(origin: origin, pairingId: "p1", deviceCredential: "cred_secret_123")
-        XCTAssertEqual(status.state, .pending)
+        XCTAssertEqual(status.status, .pending)
+        XCTAssertFalse(status.tradingEnabled)
+        XCTAssertFalse(status.proofProfileRatified)
         XCTAssertEqual(capturedAuthHeader, "Bearer cred_secret_123")
         XCTAssertNil(capturedQuery)
+        XCTAssertEqual(capturedStatusBody?["protocol"] as? String, "sentinel-wallet-link/v1")
+        XCTAssertEqual(capturedStatusBody?["pairing_id"] as? String, "p1")
 
-        // 4. Mismatched server signing_message rejected fail-closed in pollStatus
+        // 4. Nested duplicate key inside `challenge` rejected directly on ORIGINAL raw bytes (no JSONSerialization bypass)
         let challenge = makeSampleChallenge(pairingId: "p1")
         let challengeJSON = try WalletLinkCanonicalJSON.canonicalJSONString(for: challenge)
+        let dupNestedChallengeJSON = challengeJSON.replacingOccurrences(
+            of: "\"nonce\":\"nonce_001\"",
+            with: "\"nonce\":\"nonce_001\",\"nonce\":\"evil_dup\""
+        )
         StubURLProtocol.handler = { req in
             let payload = """
-            {"pairing_id":"p1","state":"browser_approved","challenge":\(challengeJSON),"signing_message":"sentinel-wallet-link/v1:address.prove\\n{\\"tampered\\":true}"}
+            {"protocol":"sentinel-wallet-link/v1","pairing_id":"p1","status":"browser_approved","trading_enabled":false,"proof_profile_ratified":false,"challenge":\(dupNestedChallengeJSON),"signing_message":null}
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+        do {
+            _ = try await client.pollStatus(origin: origin, pairingId: "p1", deviceCredential: "cred_secret_123")
+            XCTFail("Expected duplicateJSONKey rejection on nested raw challenge bytes")
+        } catch let err as WalletLinkError {
+            XCTAssertEqual(err, .duplicateJSONKey("nonce"))
+        }
+
+        // 5. Mismatched server signing_message rejected fail-closed in pollStatus
+        StubURLProtocol.handler = { req in
+            let payload = """
+            {"protocol":"sentinel-wallet-link/v1","pairing_id":"p1","status":"browser_approved","trading_enabled":false,"proof_profile_ratified":false,"challenge":\(challengeJSON),"signing_message":"sentinel-wallet-link/v1:address.prove\\n{\\"tampered\\":true}"}
             """
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data(payload.utf8))
@@ -606,10 +646,10 @@ final class WalletLinkTests: XCTestCase {
             XCTAssertEqual(err, .signingMessageMismatch)
         }
 
-        // 5. Stale cached authority on revoked proof response rejected fail-closed
+        // 6. Premature / stale authority on proof response (verified=true or trading_enabled=true) rejected fail-closed
         StubURLProtocol.handler = { req in
             let payload = """
-            {"pairing_id":"p1","request_id":"req_1","state":"revoked","verified":true,"verification_status":"VERIFIED"}
+            {"pairing_id":"p1","request_id":"req_1","address":"\(Self.historicalExchangeAddress)","sig_scheme":"bip322-simple-p2wpkh-v0","proof_b64":"\(Self.historicalExchangeProofB64)","status":"revoked","trading_enabled":false,"verified":true,"gate_status":"UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE","detail":"stale"}
             """
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (resp, Data(payload.utf8))
@@ -630,7 +670,59 @@ final class WalletLinkTests: XCTestCase {
             guard case .staleAuthorityRejected = err else { return XCTFail("Expected staleAuthorityRejected, got \(err)") }
         }
 
-        // 6. Legacy sig_scheme rejected fail-closed before network call
+        // 7. Valid gated Exchange proof response decodes cleanly and preserves UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE
+        StubURLProtocol.handler = { req in
+            let payload = """
+            {"pairing_id":"p1","request_id":"req_1","address":"\(Self.historicalExchangeAddress)","sig_scheme":"bip322-simple-p2wpkh-v0","proof_b64":"\(Self.historicalExchangeProofB64)","status":"proof_pending","trading_enabled":false,"verified":false,"gate_status":"UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE","detail":"BIP-322 verified; gate closed"}
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+        let proofResp = try await client.submitProof(
+            origin: origin,
+            request: WalletLinkProofRequest(
+                pairingId: "p1",
+                requestId: "req_1",
+                address: Self.historicalExchangeAddress,
+                proofB64: Self.historicalExchangeProofB64
+            ),
+            deviceCredential: "cred_secret_123"
+        )
+        XCTAssertEqual(proofResp.status, .proofPending)
+        XCTAssertFalse(proofResp.verified)
+        XCTAssertFalse(proofResp.tradingEnabled)
+        XCTAssertEqual(proofResp.gateStatus, "UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE")
+
+        // 8. Revoke binds pairing_id & status == revoked (rejects wrong pairing_id) and sends protocol
+        var capturedRevokeBody: [String: Any]?
+        StubURLProtocol.handler = { req in
+            if let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var d = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n > 0 { d.append(buf, count: n) } else { break }
+                }
+                capturedRevokeBody = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+            }
+            let payload = """
+            {"protocol":"sentinel-wallet-link/v1","pairing_id":"p_wrong","status":"revoked","revoked_by":"wallet","preserved_historical_binding":null,"new_intents_blocked":true}
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(payload.utf8))
+        }
+        do {
+            _ = try await client.revokePairing(origin: origin, pairingId: "p1", reason: "user_revoke", deviceCredential: "cred_secret_123")
+            XCTFail("Expected malformedSchema on revoke pairing_id mismatch")
+        } catch let err as WalletLinkError {
+            guard case .malformedSchema = err else { return XCTFail("Expected malformedSchema, got \(err)") }
+        }
+        XCTAssertEqual(capturedRevokeBody?["protocol"] as? String, "sentinel-wallet-link/v1")
+        XCTAssertEqual(capturedRevokeBody?["pairing_id"] as? String, "p1")
+
+        // 9. Legacy sig_scheme rejected fail-closed before network call
         do {
             _ = try await client.submitProof(
                 origin: origin,
@@ -648,7 +740,7 @@ final class WalletLinkTests: XCTestCase {
             guard case .proofUnsupported = err else { return XCTFail("Expected proofUnsupported, got \(err)") }
         }
 
-        // 7. Offline Exchange returns .networkUnavailable gracefully without crashing standalone wallet
+        // 10. Offline Exchange returns .networkUnavailable gracefully without crashing standalone wallet
         StubURLProtocol.handler = { _ in
             throw URLError(.cannotConnectToHost)
         }
@@ -658,6 +750,38 @@ final class WalletLinkTests: XCTestCase {
         } catch let err as WalletLinkError {
             guard case .networkUnavailable = err else { return XCTFail("Expected networkUnavailable, got \(err)") }
         }
+    }
+
+    func testExchangePublishedGoldenFixtureAndWireRequestSchemasConformance() throws {
+        // 1. Exchange-published canonical golden fixture (evidence/int02r_wallet_link_v1_golden_fixture.json,
+        //    SHA-256 770ddf4b3e3ec23b7ed1c33816f47779155c756d5d425c1fac8b09c13dde8689)
+        let goldenChallengeJSON = "{\"account_ref\":\"acctref_0123456789abcdef01234567\",\"chain_id\":\"BTCB2\",\"chain_instance_id\":\"4749eb8b297ca1304cf861dad2dad64389168e45a30af331f5be262fa27822b0\",\"expires_at_ms\":1765700300000,\"network\":\"regtest\",\"nonce\":\"00112233445566778899aabbccddeeff\",\"operation\":\"address.prove\",\"origin\":\"https://exchange.sentineldefensetechnologies.co.za\",\"pairing_id\":\"pair_000102030405060708090a0b0c0d0e0f\",\"protocol\":\"sentinel-wallet-link/v1\",\"purpose\":\"OWNERSHIP_PROOF_NOT_SPEND\",\"request_id\":\"req_0102030405060708090a0b0c\",\"scope\":\"ownership_proof\",\"wallet_address\":\"bcrt1ql3e9pgs3mmwuwrh95fecme0s0qtn2880hlwwpw\"}"
+        let parsed = try WalletLinkCanonicalJSON.decodeStrictChallenge(from: Data(goldenChallengeJSON.utf8))
+        let canonical = try WalletLinkCanonicalJSON.canonicalJSONString(for: parsed)
+        XCTAssertEqual(canonical, goldenChallengeJSON)
+        let domainMsg = try WalletLinkCanonicalJSON.domainSeparatedMessage(for: parsed)
+        XCTAssertEqual(domainMsg, Self.historicalExchangeMessage)
+        _ = try WalletLinkCanonicalJSON.validateBIP322SimpleP2WPKHWitnessBase64(Self.historicalExchangeProofB64)
+
+        // 2. Verify start/status/revoke request JSON keys match Exchange #[serde(deny_unknown_fields)] structs exactly
+        let startReq = WalletLinkStartRequest(chainInstanceId: Self.sampleCheckpointHash, walletAddress: Self.historicalExchangeAddress)
+        let startDict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(startReq)) as? [String: Any]
+        XCTAssertEqual(Set(startDict.map { Array($0.keys) } ?? []), Set(["protocol", "chain_id", "network", "chain_instance_id", "wallet_address"]))
+        XCTAssertNil(startDict?["address"])
+
+        let statusReq = WalletLinkStatusRequest(pairingId: "pair_001")
+        let statusDict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(statusReq)) as? [String: Any]
+        XCTAssertEqual(Set(statusDict.map { Array($0.keys) } ?? []), Set(["protocol", "pairing_id"]))
+
+        let revokeReq = WalletLinkRevokeRequest(pairingId: "pair_001", reason: "operator_revoke")
+        let revokeDict = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(revokeReq)) as? [String: Any]
+        XCTAssertEqual(Set(revokeDict.map { Array($0.keys) } ?? []), Set(["protocol", "pairing_id", "reason"]))
+
+        // 3. Legacy `state` field (instead of `status`) must NOT decode as WalletLinkStatusResponse
+        let legacyStateJSON = """
+        {"protocol":"sentinel-wallet-link/v1","pairing_id":"p1","state":"pending","trading_enabled":false,"proof_profile_ratified":false}
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(WalletLinkStatusResponse.self, from: Data(legacyStateJSON.utf8)))
     }
 
     func testLoopbackHTTPSExplicitTestCATrustAndStrictHostnameValidation() async throws {
@@ -705,7 +829,7 @@ final class WalletLinkTests: XCTestCase {
             def do_POST(self):
                 length = int(self.headers.get('Content-Length', 0))
                 _ = self.rfile.read(length)
-                body = json.dumps({"pairing_id": "p_tls", "state": "pending", "expires_at_ms": 1893456000000}).encode()
+                body = json.dumps({"protocol": "sentinel-wallet-link/v1", "pairing_id": "p_tls", "status": "pending", "trading_enabled": False, "proof_profile_ratified": False, "challenge": None, "signing_message": None}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
@@ -744,7 +868,7 @@ final class WalletLinkTests: XCTestCase {
             pairingId: "p_tls",
             deviceCredential: "cred_tls_123"
         )
-        XCTAssertEqual(okStatus.state, .pending)
+        XCTAssertEqual(okStatus.status, .pending)
 
         // 2. Untrusted client (no test CA anchor) FAILS CLOSED (no TLS bypass)
         let untrustedClient = try WalletLinkClient(

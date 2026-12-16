@@ -16,9 +16,10 @@ public enum WalletLinkConstants {
     public static let activationURLHost = "wallet-link"
 
     /// Validates that `chain_instance_id` is an exact 64-character lowercase hex block hash
-    /// at a positive checkpoint height (rejects genesis-only strings and fallback labels like `btcb2-regtest-local`).
+    /// at a positive checkpoint height (rejects shared regtest genesis hash and fallback labels like `btcb2-regtest-local`).
     public static func isValidChainInstanceId(_ value: String) -> Bool {
         guard value.utf8.count == 64 else { return false }
+        guard value != canonicalRegtestGenesisHash else { return false }
         return value.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
         }
@@ -302,20 +303,24 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
 }
 
 // MARK: - Wire Payloads (/api/v1/wallet-link/{start,status,proof,revoke})
+// Canonical INT-02J wire conformance:
+// - Every request includes `protocol: "sentinel-wallet-link/v1"`.
+// - Every response uses `status` (never `state`).
+// - `start` request uses `wallet_address`; `proof` request keeps exact 6 fields (`protocol`, `pairing_id`, `request_id`, `address`, `sig_scheme`, `proof_b64`).
 
 public struct WalletLinkStartRequest: Codable, Sendable, Equatable {
     public let protocolId: String
     public let chainId: String
     public let network: String
     public let chainInstanceId: String
-    public let address: String
+    public let walletAddress: String
 
     enum CodingKeys: String, CodingKey {
         case protocolId = "protocol"
         case chainId = "chain_id"
         case network = "network"
         case chainInstanceId = "chain_instance_id"
-        case address = "address"
+        case walletAddress = "wallet_address"
     }
 
     public init(
@@ -323,99 +328,133 @@ public struct WalletLinkStartRequest: Codable, Sendable, Equatable {
         chainId: String = WalletLinkConstants.supportedChainId,
         network: String = WalletLinkConstants.supportedNetwork,
         chainInstanceId: String,
-        address: String
+        walletAddress: String
     ) {
         self.protocolId = protocolId
         self.chainId = chainId
         self.network = network
         self.chainInstanceId = chainInstanceId
-        self.address = address
+        self.walletAddress = walletAddress
     }
 }
 
 public struct WalletLinkStartResponse: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
     public let deviceCredential: String
     public let verificationCode: String
     public let expiresAtMs: Int64
     public let verificationOrigin: String
+    public let chainId: String
+    public let network: String
+    public let chainInstanceId: String
+    public let status: WalletLinkState
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
         case deviceCredential = "device_credential"
         case verificationCode = "verification_code"
         case expiresAtMs = "expires_at_ms"
         case verificationOrigin = "verification_origin"
+        case chainId = "chain_id"
+        case network = "network"
+        case chainInstanceId = "chain_instance_id"
+        case status = "status"
     }
 
     public init(
+        protocolId: String = WalletLinkConstants.protocolId,
         pairingId: String,
         deviceCredential: String,
         verificationCode: String,
         expiresAtMs: Int64,
-        verificationOrigin: String
+        verificationOrigin: String,
+        chainId: String = WalletLinkConstants.supportedChainId,
+        network: String = WalletLinkConstants.supportedNetwork,
+        chainInstanceId: String,
+        status: WalletLinkState = .pending
     ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
         self.deviceCredential = deviceCredential
         self.verificationCode = verificationCode
         self.expiresAtMs = expiresAtMs
         self.verificationOrigin = verificationOrigin
+        self.chainId = chainId
+        self.network = network
+        self.chainInstanceId = chainInstanceId
+        self.status = status
     }
 }
 
 public struct WalletLinkStatusRequest: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
     }
 
-    public init(pairingId: String) {
+    public init(
+        protocolId: String = WalletLinkConstants.protocolId,
+        pairingId: String
+    ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
     }
 }
 
 public struct WalletLinkStatusResponse: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
-    public let state: WalletLinkState
+    public let status: WalletLinkState
+    public let tradingEnabled: Bool
+    public let proofProfileRatified: Bool
     public let expiresAtMs: Int64?
     public let accountRef: String?
-    public let verificationStatus: WalletLinkVerificationStatus?
     public let challenge: WalletLinkChallenge?
     /// Optional server-supplied message for byte-for-byte comparison ONLY;
     /// wallet NEVER signs opaque `signing_message` directly and fails closed on mismatch.
     public let signingMessage: String?
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
-        case state = "state"
+        case status = "status"
+        case tradingEnabled = "trading_enabled"
+        case proofProfileRatified = "proof_profile_ratified"
         case expiresAtMs = "expires_at_ms"
         case accountRef = "account_ref"
-        case verificationStatus = "verification_status"
         case challenge = "challenge"
         case signingMessage = "signing_message"
     }
 
     public init(
+        protocolId: String = WalletLinkConstants.protocolId,
         pairingId: String,
-        state: WalletLinkState,
+        status: WalletLinkState,
+        tradingEnabled: Bool = false,
+        proofProfileRatified: Bool = false,
         expiresAtMs: Int64? = nil,
         accountRef: String? = nil,
-        verificationStatus: WalletLinkVerificationStatus? = nil,
         challenge: WalletLinkChallenge? = nil,
         signingMessage: String? = nil
     ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
-        self.state = state
+        self.status = status
+        self.tradingEnabled = tradingEnabled
+        self.proofProfileRatified = proofProfileRatified
         self.expiresAtMs = expiresAtMs
         self.accountRef = accountRef
-        self.verificationStatus = verificationStatus
         self.challenge = challenge
         self.signingMessage = signingMessage
     }
 }
 
-/// Exact 6-field proof request per `INT-02R` (`protocol`, `pairing_id`, `request_id`, `address`, `sig_scheme`, `proof_b64`).
+/// Exact 6-field proof request per `INT-02R`/`INT-02J` (`protocol`, `pairing_id`, `request_id`, `address`, `sig_scheme`, `proof_b64`).
 public struct WalletLinkProofRequest: Codable, Sendable, Equatable {
     public let protocolId: String
     public let pairingId: String
@@ -453,63 +492,106 @@ public struct WalletLinkProofRequest: Codable, Sendable, Equatable {
 public struct WalletLinkProofResponse: Codable, Sendable, Equatable {
     public let pairingId: String
     public let requestId: String
-    public let state: WalletLinkState
+    public let address: String
+    public let sigScheme: String
+    public let proofB64: String
+    public let status: WalletLinkState
+    public let tradingEnabled: Bool
     public let verified: Bool
-    public let verificationStatus: WalletLinkVerificationStatus?
+    public let gateStatus: String
+    public let detail: String?
 
     enum CodingKeys: String, CodingKey {
         case pairingId = "pairing_id"
         case requestId = "request_id"
-        case state = "state"
+        case address = "address"
+        case sigScheme = "sig_scheme"
+        case proofB64 = "proof_b64"
+        case status = "status"
+        case tradingEnabled = "trading_enabled"
         case verified = "verified"
-        case verificationStatus = "verification_status"
+        case gateStatus = "gate_status"
+        case detail = "detail"
     }
 
     public init(
         pairingId: String,
         requestId: String,
-        state: WalletLinkState,
-        verified: Bool,
-        verificationStatus: WalletLinkVerificationStatus? = nil
+        address: String,
+        sigScheme: String = WalletLinkConstants.sigSchemeBIP322SimpleP2WPKH,
+        proofB64: String,
+        status: WalletLinkState,
+        tradingEnabled: Bool = false,
+        verified: Bool = false,
+        gateStatus: String = "UNVERIFIED_NO_TRADING_PROOF_PROFILE_GATE",
+        detail: String? = nil
     ) {
         self.pairingId = pairingId
         self.requestId = requestId
-        self.state = state
+        self.address = address
+        self.sigScheme = sigScheme
+        self.proofB64 = proofB64
+        self.status = status
+        self.tradingEnabled = tradingEnabled
         self.verified = verified
-        self.verificationStatus = verificationStatus
+        self.gateStatus = gateStatus
+        self.detail = detail
     }
 }
 
 public struct WalletLinkRevokeRequest: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
     public let reason: String?
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
         case reason = "reason"
     }
 
-    public init(pairingId: String, reason: String? = nil) {
+    public init(
+        protocolId: String = WalletLinkConstants.protocolId,
+        pairingId: String,
+        reason: String? = nil
+    ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
         self.reason = reason
     }
 }
 
 public struct WalletLinkRevokeResponse: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
-    public let state: WalletLinkState
-    public let revokedAtMs: Int64?
+    public let status: WalletLinkState
+    public let revokedBy: String?
+    public let preservedHistoricalBinding: String?
+    public let newIntentsBlocked: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
-        case state = "state"
-        case revokedAtMs = "revoked_at_ms"
+        case status = "status"
+        case revokedBy = "revoked_by"
+        case preservedHistoricalBinding = "preserved_historical_binding"
+        case newIntentsBlocked = "new_intents_blocked"
     }
 
-    public init(pairingId: String, state: WalletLinkState, revokedAtMs: Int64? = nil) {
+    public init(
+        protocolId: String = WalletLinkConstants.protocolId,
+        pairingId: String,
+        status: WalletLinkState,
+        revokedBy: String? = nil,
+        preservedHistoricalBinding: String? = nil,
+        newIntentsBlocked: Bool? = true
+    ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
-        self.state = state
-        self.revokedAtMs = revokedAtMs
+        self.status = status
+        self.revokedBy = revokedBy
+        self.preservedHistoricalBinding = preservedHistoricalBinding
+        self.newIntentsBlocked = newIntentsBlocked
     }
 }
 
@@ -799,6 +881,140 @@ public enum WalletLinkCanonicalJSON {
             throw WalletLinkError.malformedSchema("Trailing bytes after JSON object")
         }
         return keys
+    }
+
+    /// Extracts the exact original raw JSON object slice for a top-level key (e.g., `"challenge"`)
+    /// directly from raw UTF-8 text without `JSONSerialization` round-tripping.
+    /// Returns `nil` if the key is absent or its value is `null`. Throws if duplicate keys exist anywhere.
+    internal static func extractRawNestedObjectSlice(from json: String, key targetKey: String) throws -> String? {
+        // First pass: strictly reject duplicate keys at EVERY nesting level in original raw bytes.
+        _ = try scanTopLevelObjectKeysRejectingDuplicates(json)
+
+        let chars = Array(json.unicodeScalars)
+        var i = 0
+
+        func skipWS() {
+            while i < chars.count && (chars[i] == " " || chars[i] == "\t" || chars[i] == "\n" || chars[i] == "\r") {
+                i += 1
+            }
+        }
+
+        func parseString() throws -> String {
+            guard i < chars.count, chars[i] == "\"" else {
+                throw WalletLinkError.malformedSchema("Expected JSON string")
+            }
+            i += 1
+            var result = ""
+            while i < chars.count {
+                let c = chars[i]
+                i += 1
+                if c == "\"" { return result }
+                if c == "\\" {
+                    guard i < chars.count else { throw WalletLinkError.malformedSchema("Unterminated escape") }
+                    let esc = chars[i]
+                    i += 1
+                    switch esc {
+                    case "\"": result.append("\"")
+                    case "\\": result.append("\\")
+                    case "/": result.append("/")
+                    case "b": result.append("\u{08}")
+                    case "f": result.append("\u{0C}")
+                    case "n": result.append("\n")
+                    case "r": result.append("\r")
+                    case "t": result.append("\t")
+                    case "u":
+                        guard i + 4 <= chars.count else { throw WalletLinkError.malformedSchema("Invalid unicode escape") }
+                        let hex = String(String.UnicodeScalarView(chars[i..<(i + 4)]))
+                        guard let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) else {
+                            throw WalletLinkError.malformedSchema("Invalid unicode escape")
+                        }
+                        result.unicodeScalars.append(scalar)
+                        i += 4
+                    default:
+                        throw WalletLinkError.malformedSchema("Invalid JSON escape")
+                    }
+                } else {
+                    result.unicodeScalars.append(c)
+                }
+            }
+            throw WalletLinkError.malformedSchema("Unterminated JSON string")
+        }
+
+        func skipValue() throws -> (Int, Int) {
+            skipWS()
+            let start = i
+            guard i < chars.count else { throw WalletLinkError.malformedSchema("Unexpected end of JSON") }
+            switch chars[i] {
+            case "\"":
+                _ = try parseString()
+            case "{":
+                i += 1
+                skipWS()
+                if i < chars.count && chars[i] == "}" { i += 1; return (start, i) }
+                while true {
+                    skipWS()
+                    _ = try parseString()
+                    skipWS()
+                    guard i < chars.count && chars[i] == ":" else { throw WalletLinkError.malformedSchema("Expected ':'") }
+                    i += 1
+                    _ = try skipValue()
+                    skipWS()
+                    guard i < chars.count else { throw WalletLinkError.malformedSchema("Unterminated object") }
+                    if chars[i] == "}" { i += 1; break }
+                    guard chars[i] == "," else { throw WalletLinkError.malformedSchema("Expected ',' or '}'") }
+                    i += 1
+                }
+            case "[":
+                i += 1
+                skipWS()
+                if i < chars.count && chars[i] == "]" { i += 1; return (start, i) }
+                while true {
+                    _ = try skipValue()
+                    skipWS()
+                    guard i < chars.count else { throw WalletLinkError.malformedSchema("Unterminated array") }
+                    if chars[i] == "]" { i += 1; break }
+                    guard chars[i] == "," else { throw WalletLinkError.malformedSchema("Expected ',' or ']'") }
+                    i += 1
+                }
+            default:
+                while i < chars.count && chars[i] != "," && chars[i] != "}" && chars[i] != "]" && chars[i] != " " && chars[i] != "\n" && chars[i] != "\r" && chars[i] != "\t" {
+                    i += 1
+                }
+            }
+            return (start, i)
+        }
+
+        skipWS()
+        guard i < chars.count && chars[i] == "{" else {
+            throw WalletLinkError.malformedSchema("Top-level JSON must be an object")
+        }
+        i += 1
+        skipWS()
+        if i < chars.count && chars[i] == "}" { return nil }
+        while true {
+            skipWS()
+            let key = try parseString()
+            skipWS()
+            guard i < chars.count && chars[i] == ":" else {
+                throw WalletLinkError.malformedSchema("Expected ':' after key")
+            }
+            i += 1
+            let (valStart, valEnd) = try skipValue()
+            if key == targetKey {
+                let slice = String(String.UnicodeScalarView(chars[valStart..<valEnd]))
+                if slice == "null" { return nil }
+                guard slice.first == "{" else {
+                    throw WalletLinkError.malformedSchema("Field '\(targetKey)' must be a JSON object or null")
+                }
+                return slice
+            }
+            skipWS()
+            guard i < chars.count else { throw WalletLinkError.malformedSchema("Unterminated JSON object") }
+            if chars[i] == "}" { break }
+            guard chars[i] == "," else { throw WalletLinkError.malformedSchema("Expected ',' or '}'") }
+            i += 1
+        }
+        return nil
     }
 }
 
