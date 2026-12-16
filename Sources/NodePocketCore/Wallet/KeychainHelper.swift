@@ -38,24 +38,53 @@ public protocol WalletPassphraseCustody: Sendable {
     func retrievePassphraseInteractively(account: String) async throws -> String
 }
 
+/// Generic credential-storage seam for `WalletAuthCoordinator` (`INT-04ABW` W1).
+/// Allows callers to inject an isolated Keychain service/access-group or test backend
+/// without duplicating authentication logic or falling back to default static storage.
+public protocol AuthCredentialStore: Sendable {
+    func saveTOTPSecret(_ secretBase32: String, username: String) throws
+    func loadTOTPSecret(username: String) throws -> String
+    func deleteTOTPSecret(username: String) throws
+    func saveOperatorPassword(_ password: String, username: String) throws
+    func loadOperatorPassword(username: String) throws -> String
+    func deleteOperatorPassword(username: String) throws
+}
+
 /// Secure macOS Keychain integration for user-consented wallet passphrase storage.
 /// Strictly Keychain-exclusive: never writes passwords, keys, or seeds to files on disk.
 /// Enforces per-send and per-security-policy user-presence authentication challenges.
 public final class KeychainHelper: Sendable {
     public static let shared = KeychainHelper()
     public let serviceName: String
+    public let accessGroup: String?
 #if DEBUG
     public let allowFallbackForTesting: Bool
 
-    public init(serviceName: String = "app.nodepocket.btcb2.wallet", allowFallbackForTesting: Bool = false) {
+    public init(
+        serviceName: String = "app.nodepocket.btcb2.wallet",
+        accessGroup: String? = nil,
+        allowFallbackForTesting: Bool = false
+    ) {
         self.serviceName = serviceName
+        self.accessGroup = accessGroup
         self.allowFallbackForTesting = allowFallbackForTesting
     }
 #else
-    public init(serviceName: String = "app.nodepocket.btcb2.wallet") {
+    public init(
+        serviceName: String = "app.nodepocket.btcb2.wallet",
+        accessGroup: String? = nil
+    ) {
         self.serviceName = serviceName
+        self.accessGroup = accessGroup
     }
 #endif
+
+    private func applyIsolationScope(to query: inout [String: Any]) {
+        if let accessGroup, !accessGroup.isEmpty {
+            query[kSecAttrAccessGroup as String] = accessGroup
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+    }
 
     /// Evaluates macOS device owner authentication (Touch ID / Local Password) before authorization.
     public func authenticateUserPresence(reason: String) async throws -> Bool {
@@ -114,7 +143,7 @@ public final class KeychainHelper: Sendable {
             throw KeychainError.userPresenceAuthenticationFailed("Keychain user-presence access control unavailable.")
         }
 
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
@@ -122,15 +151,17 @@ public final class KeychainHelper: Sendable {
             kSecValueData as String: data,
             kSecAttrAccessControl as String: control
         ]
+        applyIsolationScope(to: &query)
 
         var status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem && allowExistingUpdate {
             // Explicit rotation only: update the existing item without deleting first!
-            let updateQuery: [String: Any] = [
+            var updateQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
                 kSecAttrAccount as String: account
             ]
+            applyIsolationScope(to: &updateQuery)
             let updateAttrs: [String: Any] = [
                 kSecValueData as String: data,
                 kSecAttrAccessControl as String: control
@@ -139,7 +170,7 @@ public final class KeychainHelper: Sendable {
         }
 
 #if DEBUG
-        if (status == errSecParam || status == errSecMissingEntitlement || status == -34018) && allowFallbackForTesting {
+        if accessGroup == nil && (status == errSecParam || status == errSecMissingEntitlement || status == -34018) && allowFallbackForTesting {
             // Under explicit opt-in in debug unit testing only, allow fallback test coverage.
             // Release builds strictly fail closed on -34018 / errSecMissingEntitlement.
             let fallbackQuery: [String: Any] = [
@@ -164,16 +195,17 @@ public final class KeychainHelper: Sendable {
 
     /// Checks if a passphrase exists in Keychain without modal prompt.
     public func hasPassphrase(account: String) -> Bool {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
+        applyIsolationScope(to: &query)
 
         var status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecParam || status == errSecMissingEntitlement || status == -34018 {
+        if accessGroup == nil && (status == errSecParam || status == errSecMissingEntitlement || status == -34018) {
             let fallbackQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
@@ -189,7 +221,7 @@ public final class KeychainHelper: Sendable {
     public func getPassphrase(account: String) throws -> String {
         let context = LAContext()
         context.localizedReason = "Unlock BTCB2 wallet encryption passphrase for " + account
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
@@ -197,10 +229,11 @@ public final class KeychainHelper: Sendable {
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecUseAuthenticationContext as String: context
         ]
+        applyIsolationScope(to: &query)
 
         var dataTypeRef: AnyObject?
         var status = SecItemCopyMatching(query as CFDictionary, &dataTypeRef)
-        if status == errSecParam || status == errSecMissingEntitlement || status == -34018 {
+        if accessGroup == nil && (status == errSecParam || status == errSecMissingEntitlement || status == -34018) {
             let fallbackQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
@@ -265,11 +298,12 @@ public final class KeychainHelper: Sendable {
 
     /// Removes passphrase from macOS Keychain.
     public func deletePassphrase(account: String) throws {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account
         ]
+        applyIsolationScope(to: &query)
 
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -279,3 +313,33 @@ public final class KeychainHelper: Sendable {
 }
 
 extension KeychainHelper: WalletPassphraseCustody {}
+
+extension KeychainHelper: AuthCredentialStore {
+    private static func normalizedAccountKey(_ username: String) -> String {
+        username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public func saveTOTPSecret(_ secretBase32: String, username: String) throws {
+        try savePassphrase(secretBase32, account: "totp_" + Self.normalizedAccountKey(username))
+    }
+
+    public func loadTOTPSecret(username: String) throws -> String {
+        try getPassphrase(account: "totp_" + Self.normalizedAccountKey(username))
+    }
+
+    public func deleteTOTPSecret(username: String) throws {
+        try deletePassphrase(account: "totp_" + Self.normalizedAccountKey(username))
+    }
+
+    public func saveOperatorPassword(_ password: String, username: String) throws {
+        try savePassphrase(password, account: "operator_login_" + Self.normalizedAccountKey(username))
+    }
+
+    public func loadOperatorPassword(username: String) throws -> String {
+        try getPassphrase(account: "operator_login_" + Self.normalizedAccountKey(username))
+    }
+
+    public func deleteOperatorPassword(username: String) throws {
+        try deletePassphrase(account: "operator_login_" + Self.normalizedAccountKey(username))
+    }
+}

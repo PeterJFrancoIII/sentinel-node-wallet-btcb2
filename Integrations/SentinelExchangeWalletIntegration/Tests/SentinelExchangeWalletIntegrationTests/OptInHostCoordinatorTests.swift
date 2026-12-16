@@ -761,8 +761,8 @@ final class OptInHostCoordinatorTests: XCTestCase {
             ), "Expected manifest with bad \(tag) to fail closed")
         }
 
-        // 6. Valid verified manifest + real DER X.509 CA -> constructs real public H5DisposableNativeTestHostComposition
-        // (zero custom URLSession, zero network, zero node start, zero proof signing)
+        // 6. Public H5DisposableNativeTestHostComposition fails closed when dedicated non-production Keychain Access Group entitlement is absent (`INT-04ABW` W2);
+        //    internal test init with isolated AuthCredentialStore constructs cleanly with zero network/node/proof.
         let verifiedManifest = try H5ExchangeSanitizedManifestLoader.loadAndVerify(
             architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
             expectedAttemptId: "h5-mock-001",
@@ -775,16 +775,164 @@ final class OptInHostCoordinatorTests: XCTestCase {
             disposableWalletAddress: addr,
             localKnotsRPCPort: 28743
         )
+        XCTAssertThrowsError(try H5DisposableNativeTestHostComposition(
+            manifest: verifiedManifest,
+            disposableDataDirectory: tmpDir.appendingPathComponent("unentitled_public"),
+            disposableRPCUser: "u",
+            disposableRPCPassword: "p"
+        )) { err in
+            guard case .insecureTransport = err as? WalletLinkError else {
+                return XCTFail("Expected insecureTransport when dedicated non-production Keychain entitlement absent, got \(err)")
+            }
+        }
+        let dummyStore = InMemoryIsolatedAuthStore()
         let comp = try H5DisposableNativeTestHostComposition(
             manifest: verifiedManifest,
             disposableDataDirectory: tmpDir.appendingPathComponent("valid_disposable"),
             disposableRPCUser: "u",
-            disposableRPCPassword: "p"
+            disposableRPCPassword: "p",
+            customCredentialStore: dummyStore,
+            customExchangeURLSession: nil,
+            customRPCURLSession: nil
         )
         XCTAssertEqual(comp.manifest.architectH5ReleaseMsgId, "MSG:architect-h5-release-test")
         XCTAssertTrue(comp.rpcClient.isBroadcastRestricted)
         let activeSession = await comp.sessionProvider.currentActiveSession()
         XCTAssertNil(activeSession, "Unauthenticated real WalletAuthCoordinator must return nil session fail-closed")
+    }
+
+    private final class InMemoryIsolatedAuthStore: AuthCredentialStore, @unchecked Sendable {
+        private let lock = NSLock()
+        var totp: [String: String] = [:]
+        var passwords: [String: String] = [:]
+        var failTOTPSave = false
+        var failTOTPLoad = false
+        func saveTOTPSecret(_ secretBase32: String, username: String) throws {
+            lock.lock(); defer { lock.unlock() }
+            if failTOTPSave { throw KeychainError.unexpectedStatus(errSecMissingEntitlement) }
+            totp[username.lowercased()] = secretBase32
+        }
+        func loadTOTPSecret(username: String) throws -> String {
+            lock.lock(); defer { lock.unlock() }
+            if failTOTPLoad { throw KeychainError.itemNotFound }
+            guard let v = totp[username.lowercased()] else { throw KeychainError.itemNotFound }
+            return v
+        }
+        func deleteTOTPSecret(username: String) throws {
+            lock.lock(); defer { lock.unlock() }
+            totp.removeValue(forKey: username.lowercased())
+        }
+        func saveOperatorPassword(_ password: String, username: String) throws {
+            lock.lock(); defer { lock.unlock() }
+            passwords[username.lowercased()] = password
+        }
+        func loadOperatorPassword(username: String) throws -> String {
+            lock.lock(); defer { lock.unlock() }
+            guard let v = passwords[username.lowercased()] else { throw KeychainError.itemNotFound }
+            return v
+        }
+        func deleteOperatorPassword(username: String) throws {
+            lock.lock(); defer { lock.unlock() }
+            passwords.removeValue(forKey: username.lowercased())
+        }
+    }
+
+    // MARK: - INT-04ABW W2: Same Controller First-Run Isolated Enrollment -> Login -> Fresh Verify -> Cleanup & Failure Isolation
+
+    @MainActor
+    func testH5ControllerFirstRunEnrollmentLoginFreshVerifyCleanupAndDenyIsolation() async throws {
+        let btcb2Hash = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
+        let btcHash = "4d1575b0b783f1c09420405a2b986a36a2d04e4c182ade2b506a117533d1ff39"
+        let origin = "https://localhost:18443"
+        let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("h5-abw-ctrl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ca = try generateEphemeralTestCADER(in: tmpDir)
+        let manifest = try H5SanitizedManifestContext(
+            architectH5ReleaseMsgId: "MSG:arch-rel-abw",
+            h3PassMsgId: "MSG:h3-pass-abw",
+            attemptId: "h5-abw-001",
+            trustedHTTPSOrigin: origin,
+            pinnedTestCADER: ca.data,
+            btcb2CheckpointHeight: 101,
+            btcb2ChainInstanceId: btcb2Hash,
+            btcChainInstanceId: btcHash,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        )
+        let freshRoot = tmpDir.appendingPathComponent("fresh_disposable_root")
+        try FileManager.default.createDirectory(at: freshRoot, withIntermediateDirectories: true)
+
+        let offlineCfg = URLSessionConfiguration.ephemeral
+        offlineCfg.protocolClasses = [SentinelExchangeOptInHostCoordinator.OfflineFailClosedURLProtocol.self]
+        let isolatedStore = InMemoryIsolatedAuthStore()
+        let comp = try H5DisposableNativeTestHostComposition(
+            manifest: manifest,
+            disposableDataDirectory: freshRoot,
+            disposableRPCUser: "u",
+            disposableRPCPassword: "p",
+            customCredentialStore: isolatedStore,
+            customExchangeURLSession: URLSession(configuration: offlineCfg),
+            customRPCURLSession: URLSession(configuration: offlineCfg)
+        )
+
+        let controller = H5DisposableHostController(composition: comp)
+        await controller.refreshDurableAuthState()
+        XCTAssertEqual(controller.durableAuthState, .pristineUnenrolled)
+
+        // 1. Write failure on isolated store MUST NOT falsely enroll!
+        let prov = try await controller.beginFirstRunEnrollment()
+        let t0: TimeInterval = Date().timeIntervalSince1970
+        let totp0 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t0)
+        isolatedStore.failTOTPSave = true
+        do {
+            try await controller.completeFirstRunEnrollment(password: "DisposablePass123!@#", totpCode: totp0)
+            XCTFail("Expected isolated store TOTP write failure to block enrollment")
+        } catch {}
+        XCTAssertEqual(controller.durableAuthState, .pristineUnenrolled)
+        XCTAssertFalse(controller.isAuthenticated)
+
+        // 2. Real enrollment on isolated store succeeds & opens authenticated session
+        isolatedStore.failTOTPSave = false
+        try await controller.completeFirstRunEnrollment(password: "DisposablePass123!@#", totpCode: totp0)
+        XCTAssertTrue(controller.isAuthenticated)
+        if case .enrolled(let users) = controller.durableAuthState {
+            XCTAssertEqual(users, ["disposable_op"])
+        } else {
+            XCTFail("Expected .enrolled state after first-run enrollment")
+        }
+
+        // 3. Logout clears session; wrong-namespace/missing-store load fails closed without default fallback
+        await controller.logout()
+        XCTAssertFalse(controller.isAuthenticated)
+        isolatedStore.failTOTPLoad = true
+        let t1 = t0 + 60
+        let totp1 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t1)
+        do {
+            try await controller.login(password: "DisposablePass123!@#", totpCode: totp1, time: t1)
+            XCTFail("Expected wrong-namespace/missing store read to deny login fail-closed")
+        } catch {}
+        XCTAssertFalse(controller.isAuthenticated)
+
+        // 4. Valid login -> fresh credential verification -> cleanup purges isolated store back to pristine
+        isolatedStore.failTOTPLoad = false
+        try await controller.login(password: "DisposablePass123!@#", totpCode: totp1, time: t1)
+        XCTAssertTrue(controller.isAuthenticated)
+
+        let t2 = t0 + 120
+        let totp2 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t2)
+        try await controller.verifyFreshOperatorCredentials(password: "DisposablePass123!@#", totpOrRecoveryCode: totp2, time: t2)
+
+        try await controller.cleanupDisposableOperatorAccount()
+        XCTAssertFalse(controller.isAuthenticated)
+        XCTAssertEqual(controller.durableAuthState, .pristineUnenrolled)
+        XCTAssertTrue(isolatedStore.totp.isEmpty)
+        XCTAssertTrue(isolatedStore.passwords.isEmpty)
     }
 
     // MARK: - INT-04ZW W1: Same H5 UI Controller Action Flow (start -> status -> display -> confirm -> proof; cancel/mismatch/logout -> zero proof)
@@ -1241,7 +1389,7 @@ final class OptInHostCoordinatorTests: XCTestCase {
         XCTAssertEqual(creds.user, "disposable_u")
         XCTAssertEqual(creds.password, "disposable_p")
 
-        // 8. Valid 0600 descriptor admits ONCE and constructs real H5DisposableNativeTestHostComposition
+        // 8. Valid 0600 descriptor admits ONCE and constructs composition with isolated store
         let validDesc = try writeDescriptor(name: "desc_valid.json")
         let (ctx, preparedRoot) = try H5LaunchAdmissionGate.admitAndConsumeSingleAttemptInternal(
             descriptorURL: validDesc, executableURL: fakeExecURL, canonicalRegistryURL: ledgerDir
@@ -1253,7 +1401,10 @@ final class OptInHostCoordinatorTests: XCTestCase {
             manifest: ctx,
             disposableDataDirectory: preparedRoot,
             disposableRPCUser: creds.user,
-            disposableRPCPassword: creds.password
+            disposableRPCPassword: creds.password,
+            customCredentialStore: InMemoryIsolatedAuthStore(),
+            customExchangeURLSession: nil,
+            customRPCURLSession: nil
         )
         XCTAssertTrue(comp.rpcClient.isBroadcastRestricted)
 
@@ -1267,5 +1418,26 @@ final class OptInHostCoordinatorTests: XCTestCase {
                 return XCTFail("Expected staleAuthorityRejected on replayed attempt_id, got \(err)")
             }
         }
+
+        // 10. INT-04ABW W3: Non-0700 canonical registry directory rejected fail-closed; marker write failure handled & unlinked!
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ledgerDir.path)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.consumeSingleAttemptAtomically(
+            attemptId: "h5-single-002",
+            ledgerDirectory: ledgerDir
+        )) { err in
+            guard case .staleAuthorityRejected = err as? WalletLinkError else {
+                return XCTFail("Expected staleAuthorityRejected on non-0700 registry directory, got \(err)")
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ledgerDir.path)
+        XCTAssertThrowsError(try H5LaunchAdmissionGate.consumeSingleAttemptAtomicallyInternal(
+            attemptId: "h5-write-fail-003",
+            ledgerDirectory: ledgerDir,
+            writeBytes: { _, _, _ in errno = EIO; return -1 }
+        ))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: ledgerDir.appendingPathComponent("h5-write-fail-003.consumed").path),
+            "Failed marker write must unlink incomplete marker cleanly"
+        )
     }
 }

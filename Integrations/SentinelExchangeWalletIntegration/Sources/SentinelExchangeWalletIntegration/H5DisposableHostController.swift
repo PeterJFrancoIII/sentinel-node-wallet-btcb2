@@ -23,6 +23,8 @@ public final class H5DisposableHostController: ObservableObject {
     private var isProofInFlight: Bool = false
 
     @Published public private(set) var isAuthenticated: Bool = false
+    @Published public private(set) var durableAuthState: DurableAuthState = .unknown
+    @Published public private(set) var pendingEnrollmentProvisioning: (secretBase32: String, otpauthURI: String, recoveryCodes: [String])?
     @Published public private(set) var activeRecord: WalletLinkPairingRecord?
     @Published public private(set) var displayedChallenge: WalletLinkChallenge?
     @Published public private(set) var displayedServerSigningMessage: String?
@@ -45,6 +47,92 @@ public final class H5DisposableHostController: ObservableObject {
         self.sessionProvider = composition.sessionProvider
         self.btcChainInstanceId = composition.manifest.btcChainInstanceId
         self.clock = { Int64(Date().timeIntervalSince1970 * 1000.0) }
+        Task { [weak self] in
+            await self?.refreshDurableAuthState()
+        }
+    }
+
+    public func refreshDurableAuthState() async {
+        guard let composition else { return }
+        durableAuthState = await composition.authCoordinator.evaluateDurableAuthState()
+        if case .pristineUnenrolled = durableAuthState {
+            statusBanner = "Fresh disposable root detected. Enroll local disposable operator before login."
+        } else if case .enrolled = durableAuthState, !isAuthenticated {
+            statusBanner = "Disposable operator enrolled. Log in with password + 6-digit TOTP."
+        }
+    }
+
+    public func beginFirstRunEnrollment() async throws -> (secretBase32: String, otpauthURI: String, recoveryCodes: [String]) {
+        guard let composition else {
+            throw WalletLinkError.unauthenticated("No real WalletAuthCoordinator attached.")
+        }
+        let state = await composition.authCoordinator.evaluateDurableAuthState()
+        durableAuthState = state
+        guard case .pristineUnenrolled = state else {
+            throw WalletLinkError.staleAuthorityRejected("First-run enrollment requires pristine unenrolled disposable root.")
+        }
+        let provisioned = try await composition.authCoordinator.generateEnrollmentSecret(
+            username: composition.manifest.disposableOperatorUsername
+        )
+        pendingEnrollmentProvisioning = provisioned
+        statusBanner = "Add TOTP secret in authenticator app and enter a 6-digit TOTP code + strong password to complete isolated enrollment."
+        return provisioned
+    }
+
+    public func completeFirstRunEnrollment(password: String, totpCode: String) async throws {
+        guard let composition else {
+            throw WalletLinkError.unauthenticated("No real WalletAuthCoordinator attached.")
+        }
+        guard let provisioned = pendingEnrollmentProvisioning else {
+            throw WalletLinkError.staleAuthorityRejected("Begin first-run enrollment to generate isolated TOTP provisioning first.")
+        }
+        lastErrorMessage = nil
+        do {
+            _ = try await composition.authCoordinator.enroll(
+                username: composition.manifest.disposableOperatorUsername,
+                password: password,
+                secretBase32: provisioned.secretBase32,
+                totpCode: totpCode,
+                recoveryCodes: provisioned.recoveryCodes
+            )
+            pendingEnrollmentProvisioning = nil
+            durableAuthState = await composition.authCoordinator.evaluateDurableAuthState()
+            let session = await sessionProvider.currentActiveSession()
+            isAuthenticated = (session != nil)
+            statusBanner = "Isolated disposable operator enrolled and authenticated via core WalletAuthCoordinator."
+        } catch {
+            isAuthenticated = false
+            lastErrorMessage = error.localizedDescription
+            statusBanner = "Isolated enrollment failed closed: \(error.localizedDescription)"
+            throw error
+        }
+    }
+
+    public func verifyFreshOperatorCredentials(password: String, totpOrRecoveryCode: String, time: TimeInterval = Date().timeIntervalSince1970) async throws {
+        guard let composition else {
+            throw WalletLinkError.unauthenticated("No real WalletAuthCoordinator attached.")
+        }
+        _ = try await requireFreshOperatorSession()
+        try await composition.authCoordinator.verifyFreshCredentials(
+            username: composition.manifest.disposableOperatorUsername,
+            password: password,
+            totpOrRecoveryCode: totpOrRecoveryCode,
+            time: time
+        )
+        statusBanner = "Fresh disposable operator credentials re-verified."
+    }
+
+    public func cleanupDisposableOperatorAccount() async throws {
+        guard let composition else { return }
+        invalidateDisplayedChallenge()
+        validatedPreview = nil
+        pendingEnrollmentProvisioning = nil
+        try await composition.authCoordinator.purgeOperatorRecord(
+            username: composition.manifest.disposableOperatorUsername
+        )
+        isAuthenticated = false
+        durableAuthState = await composition.authCoordinator.evaluateDurableAuthState()
+        statusBanner = "Disposable operator record and isolated credentials purged."
     }
 
     /// Internal test-only initializer exercising the EXACT same UI controller/actions with mock transport/RPC.
@@ -71,7 +159,7 @@ public final class H5DisposableHostController: ObservableObject {
         }
     }
 
-    public func login(password: String, totpCode: String) async throws {
+    public func login(password: String, totpCode: String, time: TimeInterval = Date().timeIntervalSince1970) async throws {
         guard let composition else {
             throw WalletLinkError.unauthenticated("No real WalletAuthCoordinator attached.")
         }
@@ -80,7 +168,8 @@ public final class H5DisposableHostController: ObservableObject {
             _ = try await composition.authCoordinator.login(
                 username: composition.manifest.disposableOperatorUsername,
                 password: password,
-                totpCode: totpCode
+                totpCode: totpCode,
+                time: time
             )
             let session = await sessionProvider.currentActiveSession()
             isAuthenticated = (session != nil)

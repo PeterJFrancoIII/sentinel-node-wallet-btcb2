@@ -397,7 +397,16 @@ public enum H5LaunchAdmissionGate {
     }
 
     /// Atomically consumes a single-use `attemptId` using POSIX `O_CREAT | O_EXCL` BEFORE any network operation.
+    /// Enforces strict owner-only `0700` directory mode and durably verifies full write/fsync/close (`INT-04ABW` W3).
     public static func consumeSingleAttemptAtomically(attemptId: String, ledgerDirectory: URL) throws {
+        try consumeSingleAttemptAtomicallyInternal(attemptId: attemptId, ledgerDirectory: ledgerDirectory)
+    }
+
+    internal static func consumeSingleAttemptAtomicallyInternal(
+        attemptId: String,
+        ledgerDirectory: URL,
+        writeBytes: (Int32, UnsafeRawPointer?, Int) -> Int = { Darwin.write($0, $1, $2) }
+    ) throws {
         guard !attemptId.isEmpty,
               attemptId.unicodeScalars.allSatisfy({ ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "-" || $0 == "_" }) else {
             throw WalletLinkError.invalidChallengeField("H5 attempt_id contains invalid characters.")
@@ -407,8 +416,14 @@ public enum H5LaunchAdmissionGate {
             try fm.createDirectory(at: ledgerDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         var dirStat = stat()
-        guard lstat(ledgerDirectory.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR, dirStat.st_uid == getuid() else {
+        guard lstat(ledgerDirectory.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == getuid() else {
             throw WalletLinkError.staleAuthorityRejected("Attempt ledger directory must be an owned non-symlink directory.")
+        }
+        let perms = dirStat.st_mode & 0o777
+        guard perms == 0o700 else {
+            throw WalletLinkError.staleAuthorityRejected("Canonical attempt registry directory must have strict owner-only 0700 permissions (got \(String(perms, radix: 8))).")
         }
         let markerPath = ledgerDirectory.appendingPathComponent("\(attemptId).consumed").path
         let fd = open(markerPath, O_CREAT | O_EXCL | O_WRONLY, 0o600)
@@ -416,11 +431,44 @@ public enum H5LaunchAdmissionGate {
             if errno == EEXIST {
                 throw WalletLinkError.staleAuthorityRejected("Single-use H5 attempt '\(attemptId)' has already been consumed; replay denied fail-closed.")
             }
-            throw WalletLinkError.staleAuthorityRejected("Failed to atomically record H5 attempt consumption (errno=\(errno)).")
+            throw WalletLinkError.staleAuthorityRejected("Failed to atomically create H5 attempt marker (errno=\(errno)).")
         }
-        let payload = "consumed_attempt=\(attemptId)\n"
-        _ = payload.withCString { write(fd, $0, strlen($0)) }
-        close(fd)
+
+        let payloadData = Data("consumed_attempt=\(attemptId)\n".utf8)
+        var totalWritten = 0
+        var writeErr: Int32 = 0
+        payloadData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while totalWritten < payloadData.count {
+                let n = writeBytes(fd, base.advanced(by: totalWritten), payloadData.count - totalWritten)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeErr = errno
+                    break
+                }
+                if n == 0 {
+                    writeErr = EIO
+                    break
+                }
+                totalWritten += n
+            }
+        }
+        guard totalWritten == payloadData.count else {
+            _ = close(fd)
+            _ = unlink(markerPath)
+            throw WalletLinkError.staleAuthorityRejected("Failed to durably write H5 attempt marker (errno=\(writeErr), wrote \(totalWritten)/\(payloadData.count)).")
+        }
+        guard fsync(fd) == 0 else {
+            let syncErr = errno
+            _ = close(fd)
+            _ = unlink(markerPath)
+            throw WalletLinkError.staleAuthorityRejected("Failed to fsync H5 attempt marker (errno=\(syncErr)).")
+        }
+        guard close(fd) == 0 else {
+            let closeErr = errno
+            _ = unlink(markerPath)
+            throw WalletLinkError.staleAuthorityRejected("Failed to close H5 attempt marker cleanly (errno=\(closeErr)).")
+        }
     }
 
     /// Public production admission entry: ALWAYS binds to `H5LaunchAdmissionGate.canonicalAttemptRegistryURL`
@@ -599,8 +647,48 @@ public enum H5RPCCredentialLoader {
     }
 }
 
-/// Minimal separate disposable H5 native test-host composition (`INT-04YW` W1).
-/// Public initializer NEVER accepts arbitrary custom `URLSession`s and ALWAYS requires a valid DER X.509 CA certificate.
+/// Verifies the signed non-production H5 entitlement capability (`INT-04ABW` W2):
+/// dedicated Keychain service + non-production keychain access group `S8QMQZA656.pool.sentineldefensetechnologies.h3disposable`,
+/// never falling back to standalone production `app.nodepocket.btcb2.auth` or wildcard entitlements.
+public enum H5IsolatedKeychainCapability {
+    public static let nonProductionServiceName = "pool.sentineldefensetechnologies.h3disposable.auth"
+    public static let nonProductionAccessGroup = "S8QMQZA656.pool.sentineldefensetechnologies.h3disposable"
+    public static let productionAppIdentifiers: Set<String> = [
+        "app.nodepocket.btcb2",
+        "pool.sentineldefensetechnologies.co.za",
+        "S8QMQZA656.pool.sentineldefensetechnologies.co.za"
+    ]
+
+    public static func verifyDedicatedNonProductionCapability() throws -> KeychainHelper {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let selfCode = code else {
+            throw WalletLinkError.insecureTransport("Unable to inspect current code-signing entitlements for H5 isolated Keychain capability.")
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let sc = staticCode else {
+            throw WalletLinkError.insecureTransport("Unable to inspect static code signature for H5 isolated Keychain capability.")
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(sc, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
+            throw WalletLinkError.insecureTransport("Dedicated non-production signed entitlements unavailable; failing closed before Keychain access.")
+        }
+        if let appId = entitlements["com.apple.application-identifier"] as? String ?? entitlements["application-identifier"] as? String,
+           productionAppIdentifiers.contains(where: { appId.hasSuffix($0) || appId == $0 }) {
+            throw WalletLinkError.insecureTransport("H5 disposable host refuses to run under production application-identifier '\(appId)'.")
+        }
+        let groups = entitlements["keychain-access-groups"] as? [String] ?? []
+        guard groups.contains(nonProductionAccessGroup) else {
+            throw WalletLinkError.insecureTransport("Missing dedicated non-production keychain-access-group entitlement '\(nonProductionAccessGroup)'; failing closed.")
+        }
+        return KeychainHelper(serviceName: nonProductionServiceName, accessGroup: nonProductionAccessGroup)
+    }
+}
+
+/// Minimal separate disposable H5 native test-host composition (`INT-04ABW` W2).
+/// Public initializer NEVER accepts arbitrary custom `URLSession`s or fallback Keychain helpers,
+/// ALWAYS validates DER X.509 CA certificate, and ALWAYS verifies dedicated non-production Keychain entitlement.
 public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
     public let manifest: H5SanitizedManifestContext
     public let authCoordinator: WalletAuthCoordinator
@@ -611,30 +699,33 @@ public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
     public let proofService: WalletOwnershipProofService
     public let hostCoordinator: SentinelExchangeOptInHostCoordinator
 
-    /// Production H5 disposable composition initializer: strictly validates DER X.509 CA certificate
-    /// and forbids arbitrary custom `URLSession` injection.
+    /// Production H5 disposable composition initializer: verifies dedicated non-production Keychain access group,
+    /// validates DER X.509 CA certificate, and forbids arbitrary custom `URLSession` injection.
     public convenience init(
         manifest: H5SanitizedManifestContext,
         disposableDataDirectory: URL,
         disposableRPCUser: String,
         disposableRPCPassword: String
     ) throws {
+        let isolatedKeychain = try H5IsolatedKeychainCapability.verifyDedicatedNonProductionCapability()
         try self.init(
             manifest: manifest,
             disposableDataDirectory: disposableDataDirectory,
             disposableRPCUser: disposableRPCUser,
             disposableRPCPassword: disposableRPCPassword,
+            customCredentialStore: isolatedKeychain,
             customExchangeURLSession: nil,
             customRPCURLSession: nil
         )
     }
 
-    /// Internal test-only initializer for deterministic mock transport verification (`@testable import`).
+    /// Internal test-only initializer for deterministic mock backend/transport verification (`@testable import`).
     internal init(
         manifest: H5SanitizedManifestContext,
         disposableDataDirectory: URL,
         disposableRPCUser: String,
         disposableRPCPassword: String,
+        customCredentialStore: any AuthCredentialStore,
         customExchangeURLSession: URLSession?,
         customRPCURLSession: URLSession?
     ) throws {
@@ -642,7 +733,10 @@ public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
             throw WalletLinkError.insecureTransport("H5 manifest pinnedTestCADER is not a valid DER X.509 certificate.")
         }
         self.manifest = manifest
-        self.authCoordinator = WalletAuthCoordinator(dataDirectory: disposableDataDirectory.appendingPathComponent("auth"))
+        self.authCoordinator = WalletAuthCoordinator(
+            dataDirectory: disposableDataDirectory.appendingPathComponent("auth"),
+            credentialStore: customCredentialStore
+        )
         self.sessionProvider = CoreWalletAuthSessionProvider(coordinator: authCoordinator)
         self.pairingStore = try WalletLinkPairingStore(
             storageDirectory: disposableDataDirectory.appendingPathComponent("wallet_link_store")

@@ -106,23 +106,55 @@ private struct H5DisposableHostRootView: View {
                     .font(.caption).foregroundColor(.secondary)
             }
 
-            GroupBox("1. Disposable Operator Login (Core WalletAuthCoordinator)") {
-                HStack {
-                    SecureField("Disposable Password", text: $operatorPassword)
-                    TextField("TOTP (6 digits)", text: $operatorTOTP)
-                        .frame(width: 110)
-                    Button("Login") {
-                        Task {
-                            _ = try? await controller.login(password: operatorPassword, totpCode: operatorTOTP)
-                            operatorPassword = ""
-                            operatorTOTP = ""
+            if case .pristineUnenrolled = controller.durableAuthState {
+                GroupBox("1. First-Run Isolated Disposable Operator Enrollment (Core WalletAuthCoordinator)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let provisioned = controller.pendingEnrollmentProvisioning {
+                            Text("Provision TOTP in authenticator app (secret & OTPAuth URI held in memory only; never logged):")
+                                .font(.caption2).foregroundColor(.secondary)
+                            Text("Secret: \(provisioned.secretBase32)")
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            HStack {
+                                SecureField("Strong Disposable Password", text: $operatorPassword)
+                                TextField("TOTP (6 digits)", text: $operatorTOTP)
+                                    .frame(width: 110)
+                                Button("Enroll & Unlock") {
+                                    Task {
+                                        _ = try? await controller.completeFirstRunEnrollment(password: operatorPassword, totpCode: operatorTOTP)
+                                        operatorPassword = ""
+                                        operatorTOTP = ""
+                                    }
+                                }
+                            }
+                        } else {
+                            Button("Generate Isolated Enrollment TOTP Secret") {
+                                Task {
+                                    _ = try? await controller.beginFirstRunEnrollment()
+                                }
+                            }
                         }
                     }
-                    if controller.isAuthenticated {
-                        Button("Logout") {
+                }
+            } else {
+                GroupBox("1. Disposable Operator Login (Core WalletAuthCoordinator)") {
+                    HStack {
+                        SecureField("Disposable Password", text: $operatorPassword)
+                        TextField("TOTP (6 digits)", text: $operatorTOTP)
+                            .frame(width: 110)
+                        Button("Login") {
                             Task {
-                                await controller.logout()
-                                walletPassphrase = ""
+                                _ = try? await controller.login(password: operatorPassword, totpCode: operatorTOTP)
+                                operatorPassword = ""
+                                operatorTOTP = ""
+                            }
+                        }
+                        if controller.isAuthenticated {
+                            Button("Logout") {
+                                Task {
+                                    await controller.logout()
+                                    walletPassphrase = ""
+                                }
                             }
                         }
                     }

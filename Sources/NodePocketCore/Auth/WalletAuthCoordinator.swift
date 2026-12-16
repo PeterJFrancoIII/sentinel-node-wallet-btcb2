@@ -526,7 +526,7 @@ public actor WalletAuthCoordinator {
     }
 
     public nonisolated let id: UUID = UUID()
-    private let customAuthKeychainHelper: KeychainHelper?
+    private let customCredentialStore: (any AuthCredentialStore)?
     private let deviceOwnerChallenger: DeviceOwnerChallenger
     private let spendSigningKey: SymmetricKey = SymmetricKey(size: .bits256)
     private let continuityTracker = ContinuityStateTracker()
@@ -728,16 +728,23 @@ public actor WalletAuthCoordinator {
     public init(
         dataDirectory: URL,
         customKeychainHelper: KeychainHelper? = nil,
+        credentialStore: (any AuthCredentialStore)? = nil,
         deviceOwnerChallenger: DeviceOwnerChallenger = LocalAuthenticationChallenger()
     ) {
         self.dataDirectory = dataDirectory
-        self.customAuthKeychainHelper = customKeychainHelper
+        self.customCredentialStore = credentialStore ?? customKeychainHelper
         self.deviceOwnerChallenger = deviceOwnerChallenger
         self.registryURL = dataDirectory.appendingPathComponent("auth_registry.json")
         do {
-            self.records = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+            self.records = try Self.loadRecordsStrict(
+                from: registryURL,
+                in: dataDirectory,
+                checkGlobalInitialEnrollmentDefault: self.customCredentialStore == nil
+            )
             self.registryLoadError = nil
-            Self.mergeDurableLockoutFallback(into: &self.records)
+            if self.customCredentialStore == nil {
+                Self.mergeDurableLockoutFallback(into: &self.records)
+            }
         } catch let err as AuthRegistryStorageError {
             self.records = [:]
             self.registryLoadError = err
@@ -756,14 +763,26 @@ public actor WalletAuthCoordinator {
             for (key, rec) in self.records {
                 if let legacySecret = rec.legacyTotpSecretBase32 {
                     do {
-                        try Self.saveTOTPSecretToKeychain(username: rec.username, secretBase32: legacySecret)
-                        let readBack = try Self.loadTOTPSecretFromKeychain(username: rec.username)
-                        if readBack == legacySecret {
-                            var updated = rec
-                            updated.legacyTotpSecretBase32 = nil
-                            updated.isTotpInKeychain = true
-                            self.records[key] = updated
-                            try Self.persistRecords(self.records, to: registryURL, in: dataDirectory)
+                        if let store = self.customCredentialStore {
+                            try store.saveTOTPSecret(legacySecret, username: rec.username)
+                            let readBack = try store.loadTOTPSecret(username: rec.username)
+                            if readBack == legacySecret {
+                                var updated = rec
+                                updated.legacyTotpSecretBase32 = nil
+                                updated.isTotpInKeychain = true
+                                self.records[key] = updated
+                                try Self.persistRecords(self.records, to: registryURL, in: dataDirectory)
+                            }
+                        } else {
+                            try Self.saveTOTPSecretToKeychain(username: rec.username, secretBase32: legacySecret)
+                            let readBack = try Self.loadTOTPSecretFromKeychain(username: rec.username)
+                            if readBack == legacySecret {
+                                var updated = rec
+                                updated.legacyTotpSecretBase32 = nil
+                                updated.isTotpInKeychain = true
+                                self.records[key] = updated
+                                try Self.persistRecords(self.records, to: registryURL, in: dataDirectory)
+                            }
                         }
                     } catch {
                         // If Keychain write or read-back verification fails, preserve legacyTotpSecretBase32
@@ -771,6 +790,54 @@ public actor WalletAuthCoordinator {
                     }
                 }
             }
+        }
+    }
+
+    private func saveTOTPSecret(_ secretBase32: String, username: String) throws {
+        if let store = self.customCredentialStore {
+            try store.saveTOTPSecret(secretBase32, username: username)
+        } else {
+            try Self.saveTOTPSecretToKeychain(username: username, secretBase32: secretBase32)
+        }
+    }
+
+    private func loadTOTPSecret(username: String) throws -> String {
+        if let store = self.customCredentialStore {
+            return try store.loadTOTPSecret(username: username)
+        } else {
+            return try Self.loadTOTPSecretFromKeychain(username: username)
+        }
+    }
+
+    private func deleteTOTPSecret(username: String) {
+        if let store = self.customCredentialStore {
+            try? store.deleteTOTPSecret(username: username)
+        } else {
+            Self.deleteTOTPSecretFromKeychain(username: username)
+        }
+    }
+
+    private func saveOperatorPassword(_ password: String, username: String) throws {
+        if let store = self.customCredentialStore {
+            try store.saveOperatorPassword(password, username: username)
+        } else {
+            try Self.saveOperatorPasswordToKeychain(username: username, password: password)
+        }
+    }
+
+    private func loadOperatorPassword(username: String) throws -> String {
+        if let store = self.customCredentialStore {
+            return try store.loadOperatorPassword(username: username)
+        } else {
+            return try Self.loadOperatorPasswordFromKeychain(username: username)
+        }
+    }
+
+    private func deleteOperatorPassword(username: String) {
+        if let store = self.customCredentialStore {
+            try? store.deleteOperatorPassword(username: username)
+        } else {
+            Self.deleteOperatorPasswordFromKeychain(username: username)
         }
     }
 
@@ -794,17 +861,28 @@ public actor WalletAuthCoordinator {
     public func evaluateDurableAuthState() -> DurableAuthState {
         do {
             let dirExists = FileManager.default.fileExists(atPath: dataDirectory.path)
-            let hasCompleted = UserDefaults.standard.bool(forKey: "hasCompletedInitialEnrollment")
+            let useGlobalDefaults = (self.customCredentialStore == nil)
+            let hasCompleted = useGlobalDefaults ? UserDefaults.standard.bool(forKey: "hasCompletedInitialEnrollment") : false
             let reloaded: [String: AuthRegistryRecord]
             if !dirExists && !hasCompleted {
-                reloaded = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+                reloaded = try Self.loadRecordsStrict(
+                    from: registryURL,
+                    in: dataDirectory,
+                    checkGlobalInitialEnrollmentDefault: useGlobalDefaults
+                )
             } else {
                 reloaded = try withCrossProcessLock {
-                    try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+                    try Self.loadRecordsStrict(
+                        from: registryURL,
+                        in: dataDirectory,
+                        checkGlobalInitialEnrollmentDefault: useGlobalDefaults
+                    )
                 }
             }
             var updated = reloaded
-            Self.mergeDurableLockoutFallback(into: &updated)
+            if useGlobalDefaults {
+                Self.mergeDurableLockoutFallback(into: &updated)
+            }
             self.records = updated
             self.registryLoadError = nil
         } catch let err as AuthRegistryStorageError {
@@ -822,8 +900,15 @@ public actor WalletAuthCoordinator {
 
     public func reloadRecordsFromDisk() throws {
         do {
-            var reloaded = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
-            Self.mergeDurableLockoutFallback(into: &reloaded)
+            let useGlobalDefaults = (self.customCredentialStore == nil)
+            var reloaded = try Self.loadRecordsStrict(
+                from: registryURL,
+                in: dataDirectory,
+                checkGlobalInitialEnrollmentDefault: useGlobalDefaults
+            )
+            if useGlobalDefaults {
+                Self.mergeDurableLockoutFallback(into: &reloaded)
+            }
             self.records = reloaded
             self.registryLoadError = nil
         } catch let err as AuthRegistryStorageError {
@@ -938,7 +1023,11 @@ public actor WalletAuthCoordinator {
         return try withCrossProcessLock {
             // Ensure registry is readable and uncorrupted before enrolling
             do {
-                let reloaded = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+                let reloaded = try Self.loadRecordsStrict(
+                    from: registryURL,
+                    in: dataDirectory,
+                    checkGlobalInitialEnrollmentDefault: self.customCredentialStore == nil
+                )
                 self.records = reloaded
                 self.registryLoadError = nil
             } catch let err as AuthRegistryStorageError {
@@ -959,11 +1048,27 @@ public actor WalletAuthCoordinator {
                 throw WalletAuthError.invalidTOTP
             }
 
-            // P0-1: Save TOTP secret in Keychain, not in plaintext json
-            if let customKeychain = self.customAuthKeychainHelper {
-                _ = try? customKeychain.savePassphrase(secretBase32, account: "totp_" + userKey)
-                _ = try? customKeychain.savePassphrase(password, account: "operator_login_" + userKey)
-                self.isLastPasswordSavedToKeychain = true
+            // P0-1: Save TOTP secret in credential store, not in plaintext json.
+            // On an isolated customCredentialStore, fail closed on write/readback verification
+            // and never fall back to static default storage or falsely report password-save success.
+            if let store = self.customCredentialStore {
+                do {
+                    try store.saveTOTPSecret(secretBase32, username: cleanUser)
+                    let verified = try store.loadTOTPSecret(username: cleanUser)
+                    guard verified == secretBase32 else {
+                        throw WalletAuthError.storageError("Isolated credential store failed TOTP readback verification.")
+                    }
+                } catch let err as WalletAuthError {
+                    throw err
+                } catch {
+                    throw WalletAuthError.storageError("Failed to persist TOTP secret in isolated credential store: \(error.localizedDescription)")
+                }
+                do {
+                    try store.saveOperatorPassword(password, username: cleanUser)
+                    self.isLastPasswordSavedToKeychain = true
+                } catch {
+                    self.isLastPasswordSavedToKeychain = false
+                }
             } else {
                 try Self.saveTOTPSecretToKeychain(username: cleanUser, secretBase32: secretBase32)
                 // Automatically save operator login password in macOS Keychain / Apple Passwords
@@ -1007,7 +1112,9 @@ public actor WalletAuthCoordinator {
             self.recordGeneration += 1
             self.records[userKey] = newRecord
             try saveRecords()
-            UserDefaults.standard.set(true, forKey: "hasCompletedInitialEnrollment")
+            if self.customCredentialStore == nil {
+                UserDefaults.standard.set(true, forKey: "hasCompletedInitialEnrollment")
+            }
 
             let session = WalletAuthCapability(
                 username: cleanUser,
@@ -1041,7 +1148,11 @@ public actor WalletAuthCoordinator {
 
         // Authoritatively reload records from disk before validating credentials
         do {
-            let reloaded = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+            let reloaded = try Self.loadRecordsStrict(
+                from: registryURL,
+                in: dataDirectory,
+                checkGlobalInitialEnrollmentDefault: self.customCredentialStore == nil
+            )
             // WO-27: Preserve in-memory lockout and failed attempt counters so disk write failures
             // cannot downgrade or corrupt lockout protection.
             var merged = reloaded
@@ -1118,8 +1229,12 @@ public actor WalletAuthCoordinator {
 
         let secret: String
         do {
-            secret = try Self.loadTOTPSecretFromKeychain(username: rec.username)
+            secret = try loadTOTPSecret(username: rec.username)
         } catch {
+            if self.customCredentialStore != nil {
+                recordAuthFailure(.keychainAccessDenied)
+                throw WalletAuthError.storageError("Failed to load TOTP secret from isolated credential store: \(error.localizedDescription)")
+            }
             if let legacy = rec.legacyTotpSecretBase32 {
                 // Audit 033 / 035 / 039: Non-blocking async device-owner challenge prior to unmigrated fallback
                 #if DEBUG
@@ -1229,8 +1344,8 @@ public actor WalletAuthCoordinator {
         // Audit 033 / 035: If login used unmigrated legacy secret, attempt immediate protected Keychain save and purge plaintext
         if freshRec.legacyTotpSecretBase32 != nil {
             do {
-                try Self.saveTOTPSecretToKeychain(username: freshRec.username, secretBase32: secret)
-                let verified = try Self.loadTOTPSecretFromKeychain(username: freshRec.username)
+                try saveTOTPSecret(secret, username: freshRec.username)
+                let verified = try loadTOTPSecret(username: freshRec.username)
                 if verified == secret {
                     freshRec.legacyTotpSecretBase32 = nil
                     freshRec.isTotpInKeychain = true
@@ -1247,11 +1362,13 @@ public actor WalletAuthCoordinator {
         freshRec.lockedUntil = nil
         self.records[userKey] = freshRec
         try saveRecords()
-        Self.clearDurableLockoutFallback(username: userKey)
+        if self.customCredentialStore == nil {
+            Self.clearDurableLockoutFallback(username: userKey)
+        }
 
-        // Automatically update/save operator login password in macOS Keychain / Apple Passwords
+        // Automatically update/save operator login password in configured credential store
         do {
-            try Self.saveOperatorPasswordToKeychain(username: freshRec.username, password: password)
+            try saveOperatorPassword(password, username: freshRec.username)
             self.isLastPasswordSavedToKeychain = true
         } catch {
             self.isLastPasswordSavedToKeychain = false
@@ -1286,7 +1403,11 @@ public actor WalletAuthCoordinator {
 
         // Authoritatively reload records from disk before validating credentials
         do {
-            let reloaded = try Self.loadRecordsStrict(from: registryURL, in: dataDirectory)
+            let reloaded = try Self.loadRecordsStrict(
+                from: registryURL,
+                in: dataDirectory,
+                checkGlobalInitialEnrollmentDefault: self.customCredentialStore == nil
+            )
             // WO-27: Preserve in-memory lockout and failed attempt counters so disk write failures
             // cannot downgrade or corrupt lockout protection.
             var merged = reloaded
@@ -1471,7 +1592,9 @@ public actor WalletAuthCoordinator {
         freshRec.lockedUntil = nil
         self.records[userKey] = freshRec
         try saveRecords()
-        Self.clearDurableLockoutFallback(username: userKey)
+        if self.customCredentialStore == nil {
+            Self.clearDurableLockoutFallback(username: userKey)
+        }
 
         recordAuthSuccess()
         let session = WalletAuthCapability(
@@ -1536,9 +1659,9 @@ public actor WalletAuthCoordinator {
         reason: String
     ) async throws -> (password: String?, totpCode: String?) {
         try await challengeDeviceOwner(reason: reason)
-        let pass = try? Self.loadOperatorPasswordFromKeychain(username: username)
+        let pass = try? loadOperatorPassword(username: username)
         var code: String? = nil
-        if let secret = try? Self.loadTOTPSecretFromKeychain(username: username) {
+        if let secret = try? loadTOTPSecret(username: username) {
             code = Self.generateTOTP(secret: secret)
         }
         return (pass, code)
@@ -1780,7 +1903,12 @@ public actor WalletAuthCoordinator {
             var consumedRecoveryIndex: Int? = nil
 
             if cleanCode.count == 6 && CharacterSet.decimalDigits.isSuperset(of: CharacterSet(charactersIn: cleanCode)) {
-                let secret = (try? Self.loadTOTPSecretFromKeychain(username: rec.username)) ?? rec.legacyTotpSecretBase32 ?? ""
+                let secret: String
+                if self.customCredentialStore != nil {
+                    secret = (try? loadTOTPSecret(username: rec.username)) ?? ""
+                } else {
+                    secret = (try? Self.loadTOTPSecretFromKeychain(username: rec.username)) ?? rec.legacyTotpSecretBase32 ?? ""
+                }
                 let verification = Self.verifyTOTP(secret: secret, code: cleanCode, time: time)
                 if verification.valid {
                     guard verification.timeStep > rec.lastUsedTimeStep else {
@@ -1823,19 +1951,25 @@ public actor WalletAuthCoordinator {
             self.records[userKey] = rec
             do {
                 try saveRecords()
-                Self.clearDurableLockoutFallback(username: userKey)
+                if self.customCredentialStore == nil {
+                    Self.clearDurableLockoutFallback(username: userKey)
+                }
             } catch let storageErr as AuthRegistryStorageError {
                 self.records[userKey] = originalRecord
                 self.registryLoadError = storageErr
                 recordAuthFailure(.registryUnavailable)
-                Self.saveDurableLockoutFallback(username: userKey, failedAttempts: originalRecord.failedAttempts, lockedUntil: originalRecord.lockedUntil)
+                if self.customCredentialStore == nil {
+                    Self.saveDurableLockoutFallback(username: userKey, failedAttempts: originalRecord.failedAttempts, lockedUntil: originalRecord.lockedUntil)
+                }
                 throw WalletAuthError.registryStorageError(storageErr)
             } catch {
                 self.records[userKey] = originalRecord
                 let writeErr = AuthRegistryStorageError.writeFailed(path: registryURL.path, underlyingError: error.localizedDescription)
                 self.registryLoadError = writeErr
                 recordAuthFailure(.registryUnavailable)
-                Self.saveDurableLockoutFallback(username: userKey, failedAttempts: originalRecord.failedAttempts, lockedUntil: originalRecord.lockedUntil)
+                if self.customCredentialStore == nil {
+                    Self.saveDurableLockoutFallback(username: userKey, failedAttempts: originalRecord.failedAttempts, lockedUntil: originalRecord.lockedUntil)
+                }
                 throw WalletAuthError.registryStorageError(writeErr)
             }
         }
@@ -1852,17 +1986,14 @@ public actor WalletAuthCoordinator {
             self.recordGeneration += 1
             try saveRecords()
 
-            if let customKeychain = self.customAuthKeychainHelper {
-                _ = try? customKeychain.deletePassphrase(account: "totp_" + userKey)
-                _ = try? customKeychain.deletePassphrase(account: "operator_login_" + userKey)
-            } else {
-                Self.deleteTOTPSecretFromKeychain(username: userKey)
-                Self.deleteOperatorPasswordFromKeychain(username: userKey)
-            }
+            deleteTOTPSecret(username: userKey)
+            deleteOperatorPassword(username: userKey)
 
-            Self.clearDurableLockoutFallback(username: userKey)
-            if records.isEmpty {
-                UserDefaults.standard.removeObject(forKey: "hasCompletedInitialEnrollment")
+            if self.customCredentialStore == nil {
+                Self.clearDurableLockoutFallback(username: userKey)
+                if records.isEmpty {
+                    UserDefaults.standard.removeObject(forKey: "hasCompletedInitialEnrollment")
+                }
             }
             if activeSession?.username.lowercased() == userKey {
                 activeSession = nil
@@ -1884,19 +2015,25 @@ public actor WalletAuthCoordinator {
         self.records[userKey] = rec
         do {
             try saveRecords()
-            Self.clearDurableLockoutFallback(username: userKey)
+            if self.customCredentialStore == nil {
+                Self.clearDurableLockoutFallback(username: userKey)
+            }
         } catch let storageErr as AuthRegistryStorageError {
             self.registryLoadError = storageErr
             recordAuthFailure(.registryUnavailable)
             // WO-33 Durable Lockout & Fail-Closed Policy: Persist fallback lockout in UserDefaults
             // so counter cannot be reset by process crash / reboot, and fail closed immediately.
-            Self.saveDurableLockoutFallback(username: userKey, failedAttempts: rec.failedAttempts, lockedUntil: rec.lockedUntil)
+            if self.customCredentialStore == nil {
+                Self.saveDurableLockoutFallback(username: userKey, failedAttempts: rec.failedAttempts, lockedUntil: rec.lockedUntil)
+            }
             return WalletAuthError.registryStorageError(storageErr)
         } catch {
             let writeErr = AuthRegistryStorageError.writeFailed(path: registryURL.path, underlyingError: error.localizedDescription)
             self.registryLoadError = writeErr
             recordAuthFailure(.registryUnavailable)
-            Self.saveDurableLockoutFallback(username: userKey, failedAttempts: rec.failedAttempts, lockedUntil: rec.lockedUntil)
+            if self.customCredentialStore == nil {
+                Self.saveDurableLockoutFallback(username: userKey, failedAttempts: rec.failedAttempts, lockedUntil: rec.lockedUntil)
+            }
             return WalletAuthError.registryStorageError(writeErr)
         }
         if isLockedOut {
@@ -2536,7 +2673,11 @@ public actor WalletAuthCoordinator {
 
     // MARK: - Registry Storage
 
-    public static func loadRecordsStrict(from url: URL, in dataDirectory: URL? = nil) throws -> [String: AuthRegistryRecord] {
+    public static func loadRecordsStrict(
+        from url: URL,
+        in dataDirectory: URL? = nil,
+        checkGlobalInitialEnrollmentDefault: Bool = true
+    ) throws -> [String: AuthRegistryRecord] {
         let parentDir = dataDirectory ?? url.deletingLastPathComponent()
 
         var statBuf = stat()
@@ -2571,7 +2712,7 @@ public actor WalletAuthCoordinator {
             let hasNodeMarkers = establishedMarkers.contains { marker in
                 FileManager.default.fileExists(atPath: parentDir.appendingPathComponent(marker).path)
             }
-            let hasCompletedEnrollment = UserDefaults.standard.bool(forKey: "hasCompletedInitialEnrollment")
+            let hasCompletedEnrollment = checkGlobalInitialEnrollmentDefault ? UserDefaults.standard.bool(forKey: "hasCompletedInitialEnrollment") : false
 
             var hasWalletFolder = false
             if let contents = try? FileManager.default.contentsOfDirectory(atPath: parentDir.path) {

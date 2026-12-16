@@ -2811,6 +2811,170 @@ final class WalletAuthCoordinatorTests: XCTestCase {
         // Latest token must exist
         XCTAssertEqual(tracker.getSkeleton(for: "token_109"), "skeleton_109")
     }
+
+    func testIsolatedCredentialStoreRoutingFailClosedAndZeroDefaultFallback() async throws {
+        final class MockIsolatedStore: AuthCredentialStore, @unchecked Sendable {
+            private let lock = NSLock()
+            var totp: [String: String] = [:]
+            var passwords: [String: String] = [:]
+            var failTOTPSave = false
+            var corruptTOTPReadback = false
+            var failPasswordSave = false
+            var failTOTPLoad = false
+            var callLog: [String] = []
+
+            func saveTOTPSecret(_ secretBase32: String, username: String) throws {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("saveTOTP:\(username)")
+                if failTOTPSave { throw KeychainError.unexpectedStatus(errSecMissingEntitlement) }
+                totp[username.lowercased()] = corruptTOTPReadback ? "CORRUPTED" : secretBase32
+            }
+            func loadTOTPSecret(username: String) throws -> String {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("loadTOTP:\(username)")
+                if failTOTPLoad { throw KeychainError.itemNotFound }
+                guard let v = totp[username.lowercased()] else { throw KeychainError.itemNotFound }
+                return v
+            }
+            func deleteTOTPSecret(username: String) throws {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("deleteTOTP:\(username)")
+                totp.removeValue(forKey: username.lowercased())
+            }
+            func saveOperatorPassword(_ password: String, username: String) throws {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("savePass:\(username)")
+                if failPasswordSave { throw KeychainError.unexpectedStatus(errSecMissingEntitlement) }
+                passwords[username.lowercased()] = password
+            }
+            func loadOperatorPassword(username: String) throws -> String {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("loadPass:\(username)")
+                guard let v = passwords[username.lowercased()] else { throw KeychainError.itemNotFound }
+                return v
+            }
+            func deleteOperatorPassword(username: String) throws {
+                lock.lock(); defer { lock.unlock() }
+                callLog.append("deletePass:\(username)")
+                passwords.removeValue(forKey: username.lowercased())
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sentinel_isolated_auth_store_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempDir.path)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        WalletAuthCoordinator.clearTestOverrides()
+        WalletAuthCoordinator.setAllowInMemoryMockForTesting(true)
+        defer { WalletAuthCoordinator.clearTestOverrides() }
+
+        let prevDefaultFlag = UserDefaults.standard.object(forKey: "hasCompletedInitialEnrollment")
+        UserDefaults.standard.set(false, forKey: "hasCompletedInitialEnrollment")
+        defer {
+            if let prevDefaultFlag {
+                UserDefaults.standard.set(prevDefaultFlag, forKey: "hasCompletedInitialEnrollment")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "hasCompletedInitialEnrollment")
+            }
+        }
+
+        // Plant a decoy entry in default static Keychain test map to prove zero cross-fallback
+        try WalletAuthCoordinator.saveTOTPSecretToKeychain(username: "isolated_op", secretBase32: "JBSWY3DPEHPK3PXP")
+
+        let store = MockIsolatedStore()
+        store.failTOTPSave = true
+        let coordinator = WalletAuthCoordinator(dataDirectory: tempDir, credentialStore: store)
+        await coordinator.setMockDeviceOwnerSuccessForTesting(true)
+
+        let prov = try await coordinator.generateEnrollmentSecret(username: "isolated_op")
+        let t0 = Date().timeIntervalSince1970
+        let code0 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t0)
+
+        // 1. TOTP write failure MUST fail closed and keep pristineUnenrolled
+        do {
+            _ = try await coordinator.enroll(
+                username: "isolated_op",
+                password: "StrongPassword123!@#",
+                secretBase32: prov.secretBase32,
+                totpCode: code0,
+                recoveryCodes: prov.recoveryCodes
+            )
+            XCTFail("Expected TOTP write failure to prevent enrollment")
+        } catch {}
+        let stateAfterWriteFail = await coordinator.evaluateDurableAuthState()
+        XCTAssertEqual(stateAfterWriteFail, .pristineUnenrolled)
+
+        // 2. TOTP readback mismatch MUST fail closed and keep pristineUnenrolled
+        store.failTOTPSave = false
+        store.corruptTOTPReadback = true
+        do {
+            _ = try await coordinator.enroll(
+                username: "isolated_op",
+                password: "StrongPassword123!@#",
+                secretBase32: prov.secretBase32,
+                totpCode: code0,
+                recoveryCodes: prov.recoveryCodes
+            )
+            XCTFail("Expected TOTP readback corruption to fail enrollment")
+        } catch {}
+        let stateAfterReadbackFail = await coordinator.evaluateDurableAuthState()
+        XCTAssertEqual(stateAfterReadbackFail, .pristineUnenrolled)
+
+        // 3. Password save failure still succeeds enrollment if TOTP verified, but reports isLastPasswordSavedToKeychain == false!
+        store.corruptTOTPReadback = false
+        store.failPasswordSave = true
+        _ = try await coordinator.enroll(
+            username: "isolated_op",
+            password: "StrongPassword123!@#",
+            secretBase32: prov.secretBase32,
+            totpCode: code0,
+            recoveryCodes: prov.recoveryCodes
+        )
+        let savedPassFlag = await coordinator.isLastPasswordSavedToKeychain
+        XCTAssertFalse(savedPassFlag, "Failed password save on isolated backend must report false truthfully")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: "hasCompletedInitialEnrollment"), "Isolated store must not mutate global UserDefaults.standard")
+
+        // 4. Wrong-namespace / missing TOTP in isolated store FAILS CLOSED on login & verifyFreshCredentials (ZERO static fallback)
+        store.failPasswordSave = false
+        store.failTOTPLoad = true
+        let t1 = t0 + 60
+        let code1 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t1)
+        do {
+            _ = try await coordinator.login(username: "isolated_op", password: "StrongPassword123!@#", totpCode: code1, time: t1)
+            XCTFail("Expected isolated store read failure to block login without static fallback")
+        } catch {}
+
+        // 5. Real isolated login -> biometric retrieval -> verifyFreshCredentials -> purge cleanup
+        store.failTOTPLoad = false
+        let cap = try await coordinator.login(username: "isolated_op", password: "StrongPassword123!@#", totpCode: code1, time: t1)
+        XCTAssertEqual(cap.username, "isolated_op")
+        let passSavedAfterLogin = await coordinator.isLastPasswordSavedToKeychain
+        XCTAssertTrue(passSavedAfterLogin)
+
+        let retrieved = try await coordinator.retrieveOperatorCredentialsWithBiometrics(username: "isolated_op", reason: "test")
+        XCTAssertEqual(retrieved.password, "StrongPassword123!@#")
+        XCTAssertNotNil(retrieved.totpCode)
+
+        let t2 = t0 + 120
+        let code2 = WalletAuthCoordinator.generateTOTP(secret: prov.secretBase32, time: t2)
+        try await coordinator.verifyFreshCredentials(username: "isolated_op", password: "StrongPassword123!@#", totpOrRecoveryCode: code2, time: t2)
+
+        try await coordinator.purgeOperatorRecord(username: "isolated_op")
+        XCTAssertNil(store.totp["isolated_op"])
+        XCTAssertNil(store.passwords["isolated_op"])
+        let stateAfterPurge = await coordinator.evaluateDurableAuthState()
+        XCTAssertEqual(stateAfterPurge, .pristineUnenrolled)
+
+        // Default helper vs isolated helper metadata sanity
+        XCTAssertNil(KeychainHelper.shared.accessGroup)
+        let scoped = KeychainHelper(serviceName: "isolated.svc", accessGroup: "TEAM.isolated.group")
+        XCTAssertEqual(scoped.serviceName, "isolated.svc")
+        XCTAssertEqual(scoped.accessGroup, "TEAM.isolated.group")
+    }
 }
 
 final class MockBackupURLProtocol: URLProtocol {
