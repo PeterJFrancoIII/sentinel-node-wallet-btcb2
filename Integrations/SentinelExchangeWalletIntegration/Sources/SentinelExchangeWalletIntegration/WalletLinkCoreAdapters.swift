@@ -37,23 +37,13 @@ public struct WalletLinkAddressInfo: Codable, Sendable {
     }
 }
 
-/// Optional Exchange WalletLink RPC adapters layered strictly over `NodePocketCore.BitcoinRPCClient`'s
+/// Optional Exchange WalletLink read-only RPC adapters layered strictly over `NodePocketCore.BitcoinRPCClient`'s
 /// existing public `call(method:params:walletName:)` entrypoint.
-public extension BitcoinRPCClient {
+/// Note: Low-level `signmessage` is NOT exposed publicly or internally here; it is strictly private to
+/// `WalletOwnershipProofService` after challenge validation, request-bound consent, replay check, and local operator auth.
+internal extension BitcoinRPCClient {
     func getWalletLinkAddressInfo(address: String, walletName: String? = nil) async throws -> WalletLinkAddressInfo {
         try await call(method: "getaddressinfo", params: [address], walletName: walletName)
-    }
-
-    /// Non-spending BIP-322 / message ownership proof signing wrapper.
-    /// Strictly fail-closed against arbitrary-digest or arbitrary-message signing oracles:
-    /// only domain-separated `sentinel-wallet-link/v1:address.prove\n` challenges are permitted.
-    func signOwnershipProofMessage(address: String, message: String, walletName: String? = nil) async throws -> String {
-        guard message.hasPrefix(WalletLinkConstants.domainPrefix) else {
-            throw RPCClientError.serializationError(
-                "signOwnershipProofMessage rejects messages without the exact sentinel-wallet-link/v1:address.prove domain prefix."
-            )
-        }
-        return try await call(method: "signmessage", params: [address, message], walletName: walletName)
     }
 
     /// Verifies a BIP-322 / message signature against an address via the local pinned Knots node.

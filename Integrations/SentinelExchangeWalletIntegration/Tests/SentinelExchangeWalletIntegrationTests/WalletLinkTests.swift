@@ -284,15 +284,247 @@ final class WalletLinkTests: XCTestCase {
         XCTAssertNil(try store.credentialVault.loadCredential(forPairingId: "pair_001"))
     }
 
-    func testSignOwnershipProofMessageRejectsArbitraryMessageOracle() async throws {
-        let client = BitcoinRPCClient(host: "127.0.0.1", port: 28999, user: "u", password: "p", isBroadcastRestricted: true)
-        XCTAssertTrue(client.isBroadcastRestricted)
-        do {
-            _ = try await client.signOwnershipProofMessage(address: "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n", message: "arbitrary digest 0xdeadbeef")
-            XCTFail("Expected arbitrary message signing to fail closed")
-        } catch RPCClientError.serializationError(let msg) {
-            XCTAssertTrue(msg.contains("domain prefix"))
+    private struct MockProofAuthorizer: WalletOwnershipProofAuthorizer {
+        let result: Result<Bool, Error>
+        func authorizeOwnershipProof(consent: OwnershipProofConsent) async throws -> Bool {
+            try result.get()
         }
+    }
+
+    func testOwnershipProofEnforcesRequestBoundConsentRealAuthZeroRPCSideEffectsAndReplayGuard() async throws {
+        final class SpyRPCProtocol: URLProtocol {
+            nonisolated(unsafe) static var recordedMethods: [String] = []
+            nonisolated(unsafe) static var checkpointHash: String = ""
+            nonisolated(unsafe) static var cannedProofBase64: String = ""
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let bodyData: Data
+                if let b = request.httpBody {
+                    bodyData = b
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var acc = Data()
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        acc.append(buf, count: n)
+                    }
+                    bodyData = acc
+                } else {
+                    bodyData = Data()
+                }
+                let json = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+                let method = json["method"] as? String ?? "unknown"
+                let params = json["params"] as? [Any] ?? []
+                Self.recordedMethods.append(method)
+
+                let resultObj: Any
+                switch method {
+                case "getblockchaininfo":
+                    resultObj = ["chain": "regtest", "blocks": 105, "headers": 105, "bestblockhash": Self.checkpointHash, "verificationprogress": 1.0, "initialblockdownload": false, "pruned": false]
+                case "getblockhash":
+                    let h = params.first as? Int ?? 0
+                    resultObj = (h == 0) ? WalletLinkConstants.canonicalRegtestGenesisHash : Self.checkpointHash
+                case "getaddressinfo":
+                    resultObj = ["address": params.first as? String ?? "", "ismine": true, "iswitness": true, "witness_version": 0]
+                case "walletpassphrase", "walletlock":
+                    resultObj = NSNull()
+                case "signmessage":
+                    resultObj = Self.cannedProofBase64
+                case "verifymessage":
+                    resultObj = true
+                default:
+                    resultObj = NSNull()
+                }
+                let payload = try! JSONSerialization.data(withJSONObject: ["result": resultObj, "error": NSNull(), "id": json["id"] ?? 1])
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: payload)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SpyRPCProtocol.self]
+        let session = URLSession(configuration: cfg)
+        let rpc = BitcoinRPCClient(host: "127.0.0.1", port: 28999, user: "u", password: "p", urlSession: session, isBroadcastRestricted: true)
+        XCTAssertTrue(rpc.isBroadcastRestricted)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("int04tw-consent-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = try WalletLinkPairingStore(storageDirectory: tmpDir)
+        let origin = "https://exchange.sentineldefensetechnologies.co.za"
+        let pairingId = "pair_int04tw_001"
+        let addr = "bcrt1q8azqsq2v7epm9mzvtuktak7a5jc2u5atrk4v8n"
+        let nowMs: Int64 = 1_765_000_000_000
+        let expiresAtMs: Int64 = nowMs + 120_000
+        let checkpoint = try WalletLinkChainCheckpoint(checkpointHeight: 101, chainInstanceId: Self.sampleCheckpointHash)
+        SpyRPCProtocol.checkpointHash = Self.sampleCheckpointHash
+        SpyRPCProtocol.cannedProofBase64 = Self.historicalExchangeProofB64
+
+        try store.saveRecord(WalletLinkPairingRecord(
+            pairingId: pairingId,
+            ownerUsername: "alice",
+            walletName: "test_wallet",
+            exchangeOrigin: origin,
+            accountRef: "acct_001",
+            chainInstanceId: Self.sampleCheckpointHash,
+            address: addr,
+            verificationCode: "AB12-CD34",
+            state: .browserApproved,
+            expiresAtMs: expiresAtMs,
+            createdAtMs: nowMs - 1_000
+        ))
+
+        let challenge = makeSampleChallenge(
+            origin: origin,
+            pairingId: pairingId,
+            requestId: "req_int04tw_001",
+            accountRef: "acct_001",
+            chainInstanceId: Self.sampleCheckpointHash,
+            walletAddress: addr,
+            nonce: "nonce_int04tw_001",
+            expiresAtMs: expiresAtMs
+        )
+        let exactMessage = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: challenge)
+        let validConsent = OwnershipProofConsent(
+            pairingId: pairingId,
+            requestId: challenge.requestId,
+            nonce: challenge.nonce,
+            address: addr,
+            expectedOrigin: origin,
+            ownerUsername: "alice",
+            walletName: "test_wallet",
+            canonicalSigningMessage: exactMessage,
+            approvedAtMs: nowMs - 500,
+            expiresAtMs: expiresAtMs,
+            operatorConfirmedNonSpending: true
+        )
+
+        // 1. Denied local operator auth -> fails closed with ZERO RPC/unlock/sign side effects
+        SpyRPCProtocol.recordedMethods = []
+        let deniedService = WalletOwnershipProofService(
+            rpcClient: rpc,
+            checkpoint: checkpoint,
+            authorizer: MockProofAuthorizer(result: .success(false))
+        )
+        do {
+            _ = try await deniedService.generateNonSpendingOwnershipProof(
+                challenge: challenge,
+                consent: validConsent,
+                expectedOrigin: origin,
+                expectedPairingId: pairingId,
+                walletName: "test_wallet",
+                ownerUsername: "alice",
+                walletPassphrase: "pass",
+                pairingStore: store,
+                nowMs: nowMs
+            )
+            XCTFail("Expected denied operator auth to throw")
+        } catch let err as WalletLinkError {
+            guard case .unauthenticated = err else { return XCTFail("Expected unauthenticated, got \(err)") }
+        }
+        XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Denied auth must produce ZERO RPC/unlock/sign calls")
+
+        // 2. Canceled/throwing OS auth -> fails closed with ZERO RPC/unlock/sign side effects
+        let canceledService = WalletOwnershipProofService(
+            rpcClient: rpc,
+            checkpoint: checkpoint,
+            authorizer: MockProofAuthorizer(result: .failure(KeychainError.userPresenceCanceled))
+        )
+        do {
+            _ = try await canceledService.generateNonSpendingOwnershipProof(
+                challenge: challenge,
+                consent: validConsent,
+                expectedOrigin: origin,
+                expectedPairingId: pairingId,
+                walletName: "test_wallet",
+                ownerUsername: "alice",
+                walletPassphrase: "pass",
+                pairingStore: store,
+                nowMs: nowMs
+            )
+            XCTFail("Expected canceled auth to throw")
+        } catch let err as WalletLinkError {
+            guard case .unauthenticated = err else { return XCTFail("Expected unauthenticated, got \(err)") }
+        }
+        XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Canceled auth must produce ZERO RPC/unlock/sign calls")
+
+        // 3. Stale/expired consent, mismatched request/origin/message, or unconfirmed non-spending -> ZERO RPC side effects
+        let allowService = WalletOwnershipProofService(
+            rpcClient: rpc,
+            checkpoint: checkpoint,
+            authorizer: MockProofAuthorizer(result: .success(true))
+        )
+        let badConsents: [OwnershipProofConsent] = [
+            OwnershipProofConsent(pairingId: pairingId, requestId: challenge.requestId, nonce: challenge.nonce, address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet", canonicalSigningMessage: exactMessage, approvedAtMs: nowMs - 500, expiresAtMs: nowMs - 1, operatorConfirmedNonSpending: true), // stale
+            OwnershipProofConsent(pairingId: pairingId, requestId: "req_other", nonce: challenge.nonce, address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet", canonicalSigningMessage: exactMessage, approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true), // mismatched request
+            OwnershipProofConsent(pairingId: pairingId, requestId: challenge.requestId, nonce: challenge.nonce, address: addr, expectedOrigin: "https://evil.example", ownerUsername: "alice", walletName: "test_wallet", canonicalSigningMessage: exactMessage, approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true), // mismatched origin
+            OwnershipProofConsent(pairingId: pairingId, requestId: challenge.requestId, nonce: challenge.nonce, address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet", canonicalSigningMessage: exactMessage + " ", approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: true), // mismatched message
+            OwnershipProofConsent(pairingId: pairingId, requestId: challenge.requestId, nonce: challenge.nonce, address: addr, expectedOrigin: origin, ownerUsername: "alice", walletName: "test_wallet", canonicalSigningMessage: exactMessage, approvedAtMs: nowMs - 500, expiresAtMs: expiresAtMs, operatorConfirmedNonSpending: false) // unconfirmed
+        ]
+        for badConsent in badConsents {
+            SpyRPCProtocol.recordedMethods = []
+            do {
+                _ = try await allowService.generateNonSpendingOwnershipProof(
+                    challenge: challenge,
+                    consent: badConsent,
+                    expectedOrigin: origin,
+                    expectedPairingId: pairingId,
+                    walletName: "test_wallet",
+                    ownerUsername: "alice",
+                    walletPassphrase: "pass",
+                    pairingStore: store,
+                    nowMs: nowMs
+                )
+                XCTFail("Expected invalid/stale/mismatched consent to fail closed")
+            } catch is WalletLinkError {
+                XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Invalid consent must produce ZERO RPC/unlock/sign calls")
+            }
+        }
+
+        // 4. Valid fixture path with spy RPC -> exact call sequence including walletlock relock, no actual signing
+        SpyRPCProtocol.recordedMethods = []
+        let artifact = try await allowService.generateNonSpendingOwnershipProof(
+            challenge: challenge,
+            consent: validConsent,
+            expectedOrigin: origin,
+            expectedPairingId: pairingId,
+            walletName: "test_wallet",
+            ownerUsername: "alice",
+            walletPassphrase: "pass",
+            pairingStore: store,
+            nowMs: nowMs
+        )
+        XCTAssertEqual(artifact.verificationStatus, .unverifiedNoTrading)
+        XCTAssertEqual(SpyRPCProtocol.recordedMethods, [
+            "getblockchaininfo", "getblockhash", "getblockhash", "getaddressinfo",
+            "walletpassphrase", "signmessage", "walletlock", "verifymessage"
+        ])
+
+        // 5. Replay of same challenge -> rejected fail-closed with ZERO RPC/unlock/sign side effects
+        SpyRPCProtocol.recordedMethods = []
+        do {
+            _ = try await allowService.generateNonSpendingOwnershipProof(
+                challenge: challenge,
+                consent: validConsent,
+                expectedOrigin: origin,
+                expectedPairingId: pairingId,
+                walletName: "test_wallet",
+                ownerUsername: "alice",
+                walletPassphrase: "pass",
+                pairingStore: store,
+                nowMs: nowMs
+            )
+            XCTFail("Expected replay to be rejected")
+        } catch let err as WalletLinkError {
+            XCTAssertEqual(err, .replayedRequest("req_int04tw_001"))
+        }
+        XCTAssertTrue(SpyRPCProtocol.recordedMethods.isEmpty, "Replayed request must produce ZERO RPC/unlock/sign calls")
     }
 
     func testPinnedKnotsRegtestHistoricalCrossVerifyCheckpointAnchorAndINT02RProofEndToEnd() async throws {
@@ -451,12 +683,32 @@ final class WalletLinkTests: XCTestCase {
             expiresAtMs: 1_893_456_000_000
         )
 
-        let proofService = WalletOwnershipProofService(rpcClient: rpc, checkpoint: checkpoint, proofProfileRatified: false)
+        let proofService = WalletOwnershipProofService(
+            rpcClient: rpc,
+            checkpoint: checkpoint,
+            proofProfileRatified: false,
+            authorizer: MockProofAuthorizer(result: .success(true))
+        )
+        let regtestMsg = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(nil, against: challenge)
+        let regtestConsent = OwnershipProofConsent(
+            pairingId: pairingId,
+            requestId: challenge.requestId,
+            nonce: challenge.nonce,
+            address: addr,
+            expectedOrigin: origin,
+            ownerUsername: "alice",
+            walletName: walletName,
+            canonicalSigningMessage: regtestMsg,
+            approvedAtMs: 1_765_000_000_000,
+            expiresAtMs: 1_893_456_000_000,
+            operatorConfirmedNonSpending: true
+        )
 
         // Negative: mismatched server signing_message fails closed before consuming nonce or unlocking
         do {
             _ = try await proofService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
+                consent: regtestConsent,
                 serverSigningMessage: "sentinel-wallet-link/v1:address.prove\n{\"tampered\":true}",
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
@@ -464,7 +716,6 @@ final class WalletLinkTests: XCTestCase {
                 ownerUsername: "alice",
                 walletPassphrase: walletPass,
                 pairingStore: store,
-                authValidator: { true },
                 nowMs: 1_765_000_000_000
             )
             XCTFail("Expected signingMessageMismatch rejection")
@@ -474,13 +725,13 @@ final class WalletLinkTests: XCTestCase {
 
         let artifact = try await proofService.generateNonSpendingOwnershipProof(
             challenge: challenge,
+            consent: regtestConsent,
             expectedOrigin: origin,
             expectedPairingId: pairingId,
             walletName: walletName,
             ownerUsername: "alice",
             walletPassphrase: walletPass,
             pairingStore: store,
-            authValidator: { true },
             nowMs: 1_765_000_000_000
         )
 
@@ -501,13 +752,13 @@ final class WalletLinkTests: XCTestCase {
         do {
             _ = try await proofService.generateNonSpendingOwnershipProof(
                 challenge: challenge,
+                consent: regtestConsent,
                 expectedOrigin: origin,
                 expectedPairingId: pairingId,
                 walletName: walletName,
                 ownerUsername: "alice",
                 walletPassphrase: walletPass,
                 pairingStore: store,
-                authValidator: { true },
                 nowMs: 1_765_000_000_000
             )
             XCTFail("Expected replay rejection")
