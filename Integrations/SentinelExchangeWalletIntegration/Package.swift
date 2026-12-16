@@ -25,6 +25,10 @@ let package = Package(
         .executable(
             name: "SentinelExchangeOptInHost",
             targets: ["SentinelExchangeOptInHost"]
+        ),
+        .executable(
+            name: "SentinelExchangeH5DisposableHost",
+            targets: ["SentinelExchangeH5DisposableHost"]
         )
     ],
     dependencies: [
@@ -80,6 +84,15 @@ let package = Package(
                 .product(name: "NodePocketCore", package: "NodePocketBTCB2")
             ],
             path: "Sources/SentinelExchangeOptInHost"
+        ),
+        .executableTarget(
+            name: "SentinelExchangeH5DisposableHost",
+            dependencies: [
+                "SentinelExchangeWalletIntegration",
+                "SentinelExchangeWalletIntegrationUI",
+                .product(name: "NodePocketCore", package: "NodePocketBTCB2")
+            ],
+            path: "Sources/SentinelExchangeH5DisposableHost"
         ),
         .testTarget(
             name: "SentinelExchangeWalletIntegrationTests",

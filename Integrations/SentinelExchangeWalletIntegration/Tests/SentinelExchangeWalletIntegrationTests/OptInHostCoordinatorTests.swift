@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import CryptoKit
 import NodePocketCore
 @testable import SentinelExchangeWalletIntegration
 
@@ -533,7 +534,27 @@ final class OptInHostCoordinatorTests: XCTestCase {
         }
     }
 
-    // MARK: - W1: Disposable H5 Native Test Host Composition Build & Fail-Closed Context Check
+    // MARK: - W1: Disposable H5 Manifest Loader, Startup-Denial & Real Public Construction Precheck (`INT-04YW`)
+
+    private func generateEphemeralTestCADER(in dir: URL) throws -> (url: URL, data: Data, sha256Hex: String) {
+        let keyURL = dir.appendingPathComponent("test_ca.key")
+        let derURL = dir.appendingPathComponent("test_ca.der")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        proc.arguments = [
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", keyURL.path, "-out", derURL.path, "-outform", "DER",
+            "-days", "1", "-subj", "/CN=SentinelH5UnitTestCA"
+        ]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0, "openssl must generate valid ephemeral DER X.509 test CA")
+        let data = try Data(contentsOf: derURL)
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return (derURL, data, sha)
+    }
 
     func testH5DisposableNativeTestHostCompositionFailsClosedOnMissingAuthoritativeContextAndPreservesGuards() async throws {
         let btcb2Hash = "012a6e4b619c09c2f62ea2f63e3f01ebaf5485e14d5b362d3af71cdb1167ba5b"
@@ -541,34 +562,199 @@ final class OptInHostCoordinatorTests: XCTestCase {
         let origin = "https://localhost:18443"
         let addr = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
 
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("h5-int04yw-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ca = try generateEphemeralTestCADER(in: tmpDir)
+
         // 1. Missing pinned test CA DER rejected fail-closed
         XCTAssertThrowsError(try H5SanitizedManifestContext(
             attemptId: "h5-mock-001", trustedHTTPSOrigin: origin, pinnedTestCADER: Data(),
             btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
             disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
-            disposableWalletAddress: addr, localKnotsRPCPort: 28443
+            disposableWalletAddress: addr, localKnotsRPCPort: 28743
         ))
 
-        // 2. Valid manifest composes real WalletAuthCoordinator + CoreWalletAuthSessionProvider + restricted RPC
-        // (zero network/node launch; unauthenticated session fails closed!)
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("h5-comp-test-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let manifest = try H5SanitizedManifestContext(
+        // 2. Non-exact origin rejected fail-closed
+        XCTAssertThrowsError(try H5SanitizedManifestContext(
+            attemptId: "h5-mock-001", trustedHTTPSOrigin: "https://localhost:18444", pinnedTestCADER: ca.data,
+            btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
+            disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr, localKnotsRPCPort: 28743
+        ))
+
+        // 3. Exchange reserved observer ports (28643-28646) rejected fail-closed
+        for reservedPort in 28643...28646 {
+            XCTAssertThrowsError(try H5SanitizedManifestContext(
+                attemptId: "h5-mock-001", trustedHTTPSOrigin: origin, pinnedTestCADER: ca.data,
+                btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
+                disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
+                disposableWalletAddress: addr, localKnotsRPCPort: reservedPort
+            ))
+        }
+
+        // 4. Invalid non-X.509 DER bytes rejected fail-closed by H5DisposableNativeTestHostComposition (no bypass)
+        let bogusDERManifest = try H5SanitizedManifestContext(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
             attemptId: "h5-mock-001", trustedHTTPSOrigin: origin, pinnedTestCADER: Data([0x30, 0x82, 0x01, 0x00]),
             btcb2CheckpointHeight: 101, btcb2ChainInstanceId: btcb2Hash, btcChainInstanceId: btcHash,
             disposableOperatorUsername: "disposable_op", disposableWalletName: "disposable_wallet",
-            disposableWalletAddress: addr, localKnotsRPCPort: 28443
+            disposableWalletAddress: addr, localKnotsRPCPort: 28743
         )
-        let offlineCfg = URLSessionConfiguration.ephemeral
-        offlineCfg.protocolClasses = [SentinelExchangeOptInHostCoordinator.OfflineFailClosedURLProtocol.self]
-        let comp = try H5DisposableNativeTestHostComposition(
-            manifest: manifest,
-            disposableDataDirectory: tmpDir,
+        XCTAssertThrowsError(try H5DisposableNativeTestHostComposition(
+            manifest: bogusDERManifest,
+            disposableDataDirectory: tmpDir.appendingPathComponent("bogus"),
             disposableRPCUser: "u",
-            disposableRPCPassword: "p",
-            customExchangeURLSession: URLSession(configuration: offlineCfg),
-            customRPCURLSession: URLSession(configuration: offlineCfg)
+            disposableRPCPassword: "p"
+        ))
+
+        // 5. H5ExchangeSanitizedManifestLoader verifies exact Exchange int03r-dual-ledger-regtest-manifest-v1 schema + hashes
+        func makeManifestJSON(
+            authoritative: Bool = false,
+            knotsSubversion: String = "/Satoshi:29.4.3/Knots:20260508/",
+            coreSubversion: String = "/Satoshi:30.5.0/"
+        ) -> Data {
+            let s = """
+            {
+              "manifest_id": "int03r-dual-ledger-regtest-manifest-v1",
+              "attempt_id": "h5-mock-001",
+              "scope": "REGTEST_FIXTURE_ONLY",
+              "authoritative": \(authoritative ? "true" : "false"),
+              "proof_profile_ratified": false,
+              "trading_enabled": false,
+              "exchange_origin": "https://localhost:18443",
+              "distinct_checkpoints_verified": true,
+              "ledgers": {
+                "BTCB2": {
+                  "chain_id": "BTCB2",
+                  "network": "regtest",
+                  "checkpoint_height": 101,
+                  "chain_instance_id": "\(btcb2Hash)",
+                  "observer_subversion": "\(knotsSubversion)",
+                  "observer_verified_via_rpc": true,
+                  "p2p_peer": "127.0.0.1:28644"
+                },
+                "BTC": {
+                  "chain_id": "BTC",
+                  "network": "regtest",
+                  "checkpoint_height": 101,
+                  "chain_instance_id": "\(btcHash)",
+                  "observer_subversion": "\(coreSubversion)",
+                  "distinct_bitcoin_core_binary": true,
+                  "observer_verified_via_rpc": true,
+                  "p2p_peer": "127.0.0.1:28646"
+                }
+              }
+            }
+            """
+            return Data(s.utf8)
+        }
+
+        let validManifestData = makeManifestJSON()
+        let validManifestURL = tmpDir.appendingPathComponent("manifest.json")
+        try validManifestData.write(to: validManifestURL)
+        let validManifestSHA = SHA256.hash(data: validManifestData).map { String(format: "%02x", $0) }.joined()
+
+        // 5a. Missing / malformed Architect H5 release ID -> denied fail-closed
+        XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: validManifestURL,
+            expectedManifestSHA256Hex: validManifestSHA,
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: ca.sha256Hex,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        ))
+
+        // 5b. Manifest SHA-256 mismatch -> denied fail-closed
+        XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: validManifestURL,
+            expectedManifestSHA256Hex: String(repeating: "0", count: 64),
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: ca.sha256Hex,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        ))
+
+        // 5c. CA DER SHA-256 mismatch -> denied fail-closed
+        XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: validManifestURL,
+            expectedManifestSHA256Hex: validManifestSHA,
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: String(repeating: "f", count: 64),
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        ))
+
+        // 5d. authoritative=true -> denied fail-closed
+        let badAuthData = makeManifestJSON(authoritative: true)
+        let badAuthURL = tmpDir.appendingPathComponent("manifest_bad_auth.json")
+        try badAuthData.write(to: badAuthURL)
+        let badAuthSHA = SHA256.hash(data: badAuthData).map { String(format: "%02x", $0) }.joined()
+        XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: badAuthURL,
+            expectedManifestSHA256Hex: badAuthSHA,
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: ca.sha256Hex,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        ))
+
+        // 5e. Wrong observer subversion -> denied fail-closed
+        let badSubverData = makeManifestJSON(coreSubversion: "/Satoshi:29.4.3/Knots:20260508/")
+        let badSubverURL = tmpDir.appendingPathComponent("manifest_bad_subver.json")
+        try badSubverData.write(to: badSubverURL)
+        let badSubverSHA = SHA256.hash(data: badSubverData).map { String(format: "%02x", $0) }.joined()
+        XCTAssertThrowsError(try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: badSubverURL,
+            expectedManifestSHA256Hex: badSubverSHA,
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: ca.sha256Hex,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
+        ))
+
+        // 6. Valid verified manifest + real DER X.509 CA -> constructs real public H5DisposableNativeTestHostComposition
+        // (zero custom URLSession, zero network, zero node start, zero proof signing)
+        let verifiedManifest = try H5ExchangeSanitizedManifestLoader.loadAndVerify(
+            architectH5ReleaseMsgId: "MSG:architect-h5-release-test",
+            expectedAttemptId: "h5-mock-001",
+            manifestURL: validManifestURL,
+            expectedManifestSHA256Hex: validManifestSHA,
+            caDERURL: ca.url,
+            expectedCADERSHA256Hex: ca.sha256Hex,
+            disposableOperatorUsername: "disposable_op",
+            disposableWalletName: "disposable_wallet",
+            disposableWalletAddress: addr,
+            localKnotsRPCPort: 28743
         )
+        let comp = try H5DisposableNativeTestHostComposition(
+            manifest: verifiedManifest,
+            disposableDataDirectory: tmpDir.appendingPathComponent("valid_disposable"),
+            disposableRPCUser: "u",
+            disposableRPCPassword: "p"
+        )
+        XCTAssertEqual(comp.manifest.architectH5ReleaseMsgId, "MSG:architect-h5-release-test")
         XCTAssertTrue(comp.rpcClient.isBroadcastRestricted)
         let activeSession = await comp.sessionProvider.currentActiveSession()
         XCTAssertNil(activeSession, "Unauthenticated real WalletAuthCoordinator must return nil session fail-closed")

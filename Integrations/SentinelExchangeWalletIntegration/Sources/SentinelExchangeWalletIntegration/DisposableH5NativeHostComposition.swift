@@ -1,11 +1,9 @@
 import Foundation
 import Security
+import CryptoKit
 import NodePocketCore
 
 /// Exact displayed challenge-bound operator consent snapshot (`INT-04XW` W1).
-/// Replaces generic `Bool` preapproval: binds the operator's approval strictly to the exact
-/// challenge fields and reconstructed canonical signing message displayed in the UI.
-/// If the live challenge fetched during proof execution differs in ANY field, admission fails closed.
 public struct DisplayedChallengeConsentSnapshot: Sendable, Equatable {
     public let pairingId: String
     public let requestId: String
@@ -55,9 +53,15 @@ public struct DisplayedChallengeConsentSnapshot: Sendable, Equatable {
     }
 }
 
-/// Sanitized, manifest-pinned H5 qualification context (`INT-04XW` W1).
-/// Contains ONLY non-secret public anchors, loopback origin, pinned test CA DER, and disposable identifiers.
+/// Sanitized, manifest-pinned H5 qualification context (`INT-04YW` W1).
 public struct H5SanitizedManifestContext: Sendable, Equatable {
+    public static let requiredHTTPSOrigin = "https://localhost:18443"
+    public static let requiredManifestId = "int03r-dual-ledger-regtest-manifest-v1"
+    public static let requiredKnotsSubversion = "/Satoshi:29.4.3/Knots:20260508/"
+    public static let requiredCoreSubversion = "/Satoshi:30.5.0/"
+    public static let exchangeReservedPorts: ClosedRange<Int> = 28643...28646
+
+    public let architectH5ReleaseMsgId: String
     public let attemptId: String
     public let trustedHTTPSOrigin: String
     public let pinnedTestCADER: Data
@@ -71,6 +75,7 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
     public let localKnotsRPCPort: Int
 
     public init(
+        architectH5ReleaseMsgId: String = "",
         attemptId: String,
         trustedHTTPSOrigin: String,
         pinnedTestCADER: Data,
@@ -86,6 +91,9 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
         guard !attemptId.isEmpty else {
             throw WalletLinkError.invalidChallengeField("H5 attemptId must be non-empty.")
         }
+        guard trustedHTTPSOrigin == Self.requiredHTTPSOrigin else {
+            throw WalletLinkError.untrustedOrigin("H5 manifest origin must equal exact '\(Self.requiredHTTPSOrigin)' (got '\(trustedHTTPSOrigin)').")
+        }
         guard !pinnedTestCADER.isEmpty else {
             throw WalletLinkError.insecureTransport("H5 manifest must supply explicit pinned test CA DER bytes.")
         }
@@ -100,9 +108,10 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
         guard localKnotsRPCHost == "127.0.0.1" else {
             throw WalletLinkError.insecureTransport("Disposable H5 Knots RPC must remain strictly loopback 127.0.0.1.")
         }
-        guard localKnotsRPCPort > 0 && localKnotsRPCPort <= 65535 else {
-            throw WalletLinkError.invalidChallengeField("Invalid localKnotsRPCPort.")
+        guard localKnotsRPCPort > 0 && localKnotsRPCPort <= 65535 && !Self.exchangeReservedPorts.contains(localKnotsRPCPort) else {
+            throw WalletLinkError.invalidChallengeField("Wallet H5 RPC port must be valid and disjoint from Exchange observer ports 28643-28646.")
         }
+        self.architectH5ReleaseMsgId = architectH5ReleaseMsgId
         self.attemptId = attemptId
         self.trustedHTTPSOrigin = trustedHTTPSOrigin
         self.pinnedTestCADER = pinnedTestCADER
@@ -117,18 +126,111 @@ public struct H5SanitizedManifestContext: Sendable, Equatable {
     }
 }
 
-/// Minimal separate disposable H5 native test-host composition (`INT-04XW` W1).
-///
-/// Composes ONLY existing real core & integration components with zero duplicate custody/auth:
-/// - Real `NodePocketCore.WalletAuthCoordinator(dataDirectory: disposableDataDirectory)`
-/// - Real `CoreWalletAuthSessionProvider(coordinator:)` + real `SystemDeviceOwnerProofAuthorizer()`
-/// - Real `WalletLinkPairingStore` (protected credential vault in disposable directory)
-/// - Real `BitcoinRPCClient(..., isBroadcastRestricted: true)` (strictly non-spending/broadcast-locked)
-/// - Real `WalletLinkClient` pinned strictly to the manifest HTTPS origin + test CA DER
-/// - Real `SentinelExchangeOptInHostCoordinator` (pairing/status/proof/preview/revoke)
-///
-/// NOTE: Construction does NOT launch any node, network request, or proof signing.
-/// Live execution remains strictly gated behind recorded H3 PASS + explicit Architect H5 release.
+/// Strict loader for Exchange's sanitized H5 harness manifest (`int03r-dual-ledger-regtest-manifest-v1`)
+/// and independently communicated manifest + CA DER SHA-256 digests (`INT-04YW` W1).
+public enum H5ExchangeSanitizedManifestLoader {
+    public static func loadAndVerify(
+        architectH5ReleaseMsgId: String,
+        expectedAttemptId: String,
+        manifestURL: URL,
+        expectedManifestSHA256Hex: String,
+        caDERURL: URL,
+        expectedCADERSHA256Hex: String,
+        disposableOperatorUsername: String,
+        disposableWalletName: String,
+        disposableWalletAddress: String,
+        localKnotsRPCPort: Int
+    ) throws -> H5SanitizedManifestContext {
+        guard architectH5ReleaseMsgId.hasPrefix("MSG:") && architectH5ReleaseMsgId.count > 8 else {
+            throw WalletLinkError.unauthenticated("Recorded Architect H5 release message ID (MSG:...) is required before launch.")
+        }
+        let rawManifest = try Data(contentsOf: manifestURL)
+        let actualManifestSHA = SHA256.hash(data: rawManifest).map { String(format: "%02x", $0) }.joined()
+        guard actualManifestSHA == expectedManifestSHA256Hex.lowercased() else {
+            throw WalletLinkError.staleAuthorityRejected("H5 manifest SHA-256 mismatch: expected \(expectedManifestSHA256Hex.lowercased()), got \(actualManifestSHA).")
+        }
+        let rawCADER = try Data(contentsOf: caDERURL)
+        let actualCASHA = SHA256.hash(data: rawCADER).map { String(format: "%02x", $0) }.joined()
+        guard actualCASHA == expectedCADERSHA256Hex.lowercased() else {
+            throw WalletLinkError.insecureTransport("H5 pinned CA DER SHA-256 mismatch: expected \(expectedCADERSHA256Hex.lowercased()), got \(actualCASHA).")
+        }
+        guard SecCertificateCreateWithData(nil, rawCADER as CFData) != nil else {
+            throw WalletLinkError.insecureTransport("H5 pinned CA file is not a valid DER X.509 certificate.")
+        }
+
+        let ast = try TradePreviewCanonicalJSON.parseStrict(from: rawManifest)
+        guard case .object(let rootMembers) = ast else {
+            throw WalletLinkError.malformedSchema("H5 manifest root must be a JSON object.")
+        }
+        let root = Dictionary(uniqueKeysWithValues: rootMembers.map { ($0.key, $0.value) })
+
+        func reqStr(_ dict: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> String {
+            guard case .string(let s) = dict[key] else { throw WalletLinkError.malformedSchema("Missing string '\(key)' in H5 manifest.") }
+            return s
+        }
+        func reqBool(_ dict: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> Bool {
+            guard case .bool(let b) = dict[key] else { throw WalletLinkError.malformedSchema("Missing bool '\(key)' in H5 manifest.") }
+            return b
+        }
+        func reqInt(_ dict: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> Int {
+            guard case .integer(let n) = dict[key] else { throw WalletLinkError.malformedSchema("Missing integer '\(key)' in H5 manifest.") }
+            return Int(n)
+        }
+        func reqObj(_ dict: [String: TradePreviewCanonicalJSON.Value], _ key: String) throws -> [String: TradePreviewCanonicalJSON.Value] {
+            guard case .object(let m) = dict[key] else { throw WalletLinkError.malformedSchema("Missing object '\(key)' in H5 manifest.") }
+            return Dictionary(uniqueKeysWithValues: m.map { ($0.key, $0.value) })
+        }
+
+        guard try reqStr(root, "manifest_id") == H5SanitizedManifestContext.requiredManifestId,
+              try reqStr(root, "attempt_id") == expectedAttemptId,
+              try reqStr(root, "scope") == "REGTEST_FIXTURE_ONLY",
+              try reqBool(root, "authoritative") == false,
+              try reqBool(root, "proof_profile_ratified") == false,
+              try reqBool(root, "trading_enabled") == false,
+              try reqBool(root, "distinct_checkpoints_verified") == true else {
+            throw WalletLinkError.staleAuthorityRejected("H5 manifest mandatory scope/attempt/authority gates failed.")
+        }
+        let origin = try reqStr(root, "exchange_origin")
+        let ledgers = try reqObj(root, "ledgers")
+        let btcb2 = try reqObj(ledgers, "BTCB2")
+        let btc = try reqObj(ledgers, "BTC")
+
+        guard try reqStr(btcb2, "chain_id") == "BTCB2",
+              try reqStr(btcb2, "network") == "regtest",
+              try reqStr(btcb2, "observer_subversion") == H5SanitizedManifestContext.requiredKnotsSubversion,
+              try reqBool(btcb2, "observer_verified_via_rpc") == true else {
+            throw WalletLinkError.chainMismatch(expected: "BTCB2 regtest Knots 29.4.3", actual: "invalid ledgers.BTCB2")
+        }
+        guard try reqStr(btc, "chain_id") == "BTC",
+              try reqStr(btc, "network") == "regtest",
+              try reqStr(btc, "observer_subversion") == H5SanitizedManifestContext.requiredCoreSubversion,
+              try reqBool(btc, "distinct_bitcoin_core_binary") == true,
+              try reqBool(btc, "observer_verified_via_rpc") == true else {
+            throw WalletLinkError.chainMismatch(expected: "BTC regtest Core 30.5.0", actual: "invalid ledgers.BTC")
+        }
+
+        let btcb2Height = try reqInt(btcb2, "checkpoint_height")
+        let btcb2Hash = try reqStr(btcb2, "chain_instance_id")
+        let btcHash = try reqStr(btc, "chain_instance_id")
+
+        return try H5SanitizedManifestContext(
+            architectH5ReleaseMsgId: architectH5ReleaseMsgId,
+            attemptId: expectedAttemptId,
+            trustedHTTPSOrigin: origin,
+            pinnedTestCADER: rawCADER,
+            btcb2CheckpointHeight: btcb2Height,
+            btcb2ChainInstanceId: btcb2Hash,
+            btcChainInstanceId: btcHash,
+            disposableOperatorUsername: disposableOperatorUsername,
+            disposableWalletName: disposableWalletName,
+            disposableWalletAddress: disposableWalletAddress,
+            localKnotsRPCPort: localKnotsRPCPort
+        )
+    }
+}
+
+/// Minimal separate disposable H5 native test-host composition (`INT-04YW` W1).
+/// Public initializer NEVER accepts arbitrary custom `URLSession`s and ALWAYS requires a valid DER X.509 CA certificate.
 public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
     public let manifest: H5SanitizedManifestContext
     public let authCoordinator: WalletAuthCoordinator
@@ -139,25 +241,42 @@ public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
     public let proofService: WalletOwnershipProofService
     public let hostCoordinator: SentinelExchangeOptInHostCoordinator
 
-    public init(
+    /// Production H5 disposable composition initializer: strictly validates DER X.509 CA certificate
+    /// and forbids arbitrary custom `URLSession` injection.
+    public convenience init(
+        manifest: H5SanitizedManifestContext,
+        disposableDataDirectory: URL,
+        disposableRPCUser: String,
+        disposableRPCPassword: String
+    ) throws {
+        try self.init(
+            manifest: manifest,
+            disposableDataDirectory: disposableDataDirectory,
+            disposableRPCUser: disposableRPCUser,
+            disposableRPCPassword: disposableRPCPassword,
+            customExchangeURLSession: nil,
+            customRPCURLSession: nil
+        )
+    }
+
+    /// Internal test-only initializer for deterministic mock transport verification (`@testable import`).
+    internal init(
         manifest: H5SanitizedManifestContext,
         disposableDataDirectory: URL,
         disposableRPCUser: String,
         disposableRPCPassword: String,
-        customExchangeURLSession: URLSession? = nil,
-        customRPCURLSession: URLSession? = nil
+        customExchangeURLSession: URLSession?,
+        customRPCURLSession: URLSession?
     ) throws {
+        guard let anchorCert = SecCertificateCreateWithData(nil, manifest.pinnedTestCADER as CFData) else {
+            throw WalletLinkError.insecureTransport("H5 manifest pinnedTestCADER is not a valid DER X.509 certificate.")
+        }
         self.manifest = manifest
-        // 1. Existing real WalletAuthCoordinator in isolated disposable directory (zero production data touch)
         self.authCoordinator = WalletAuthCoordinator(dataDirectory: disposableDataDirectory.appendingPathComponent("auth"))
         self.sessionProvider = CoreWalletAuthSessionProvider(coordinator: authCoordinator)
-
-        // 2. Existing protected WalletLinkPairingStore in isolated disposable directory
         self.pairingStore = try WalletLinkPairingStore(
             storageDirectory: disposableDataDirectory.appendingPathComponent("wallet_link_store")
         )
-
-        // 3. Restricted loopback-only BitcoinRPCClient (isBroadcastRestricted == true always)
         self.rpcClient = BitcoinRPCClient(
             host: manifest.localKnotsRPCHost,
             port: manifest.localKnotsRPCPort,
@@ -166,21 +285,11 @@ public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
             urlSession: customRPCURLSession,
             isBroadcastRestricted: true
         )
-
-        // 4. Manifest-pinned HTTPS WalletLinkClient with explicit pinned test CA SecCertificate (zero insecure TLS bypass)
-        var anchors: [SecCertificate] = []
-        if let cert = SecCertificateCreateWithData(nil, manifest.pinnedTestCADER as CFData) {
-            anchors.append(cert)
-        } else if customExchangeURLSession == nil {
-            throw WalletLinkError.insecureTransport("H5 manifest pinnedTestCADER is not a valid DER X.509 certificate.")
-        }
         self.exchangeClient = try WalletLinkClient(
             trustedOrigins: [manifest.trustedHTTPSOrigin],
-            trustedAnchorCertificates: anchors,
+            trustedAnchorCertificates: [anchorCert],
             urlSession: customExchangeURLSession
         )
-
-        // 5. Real WalletOwnershipProofService (real SystemDeviceOwnerProofAuthorizer + real CoreWalletAuthSessionProvider + real wall clock)
         let checkpoint = try WalletLinkChainCheckpoint(
             checkpointHeight: manifest.btcb2CheckpointHeight,
             chainInstanceId: manifest.btcb2ChainInstanceId
@@ -190,8 +299,6 @@ public final class H5DisposableNativeTestHostComposition: @unchecked Sendable {
             checkpoint: checkpoint,
             sessionProvider: sessionProvider
         )
-
-        // 6. Real typed coordinator wiring pairing/status/proof/preview/revoke
         self.hostCoordinator = SentinelExchangeOptInHostCoordinator(
             trustedOrigin: manifest.trustedHTTPSOrigin,
             ownerUsername: manifest.disposableOperatorUsername,
