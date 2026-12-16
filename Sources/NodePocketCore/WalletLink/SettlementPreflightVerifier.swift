@@ -15,6 +15,7 @@ public enum SettlementPreflightError: Error, LocalizedError, Sendable, Equatable
     case fixtureHashMismatch(expected: String, actual: String)
     case fixtureConformanceMismatch(String)
     case invalidScopeFlag(String)
+    case curveValidatorUnavailable
 
     public var errorDescription: String? {
         switch self {
@@ -30,6 +31,7 @@ public enum SettlementPreflightError: Error, LocalizedError, Sendable, Equatable
         case .fixtureHashMismatch(let exp, let act): return "Unsigned settlement fixture SHA-256 mismatch: expected \(exp), got \(act)"
         case .fixtureConformanceMismatch(let m): return "Unsigned settlement fixture conformance mismatch: \(m)"
         case .invalidScopeFlag(let m): return "Invalid or unsafe scope flag in settlement preflight fixture: \(m)"
+        case .curveValidatorUnavailable: return "secp256k1 on-curve public-key validator is unavailable; failing closed."
         }
     }
 }
@@ -58,10 +60,10 @@ public struct OfflineBTCB2SettlementPlanReport: Sendable, Equatable {
     /// Hardcoded offline non-authoritative safety & boundary invariants.
     public let isNonAuthoritative: Bool = true
     public let canSignOrBroadcast: Bool = false
-    /// Explicit fail-closed disclosure: NodePocketCore has no audited secp256k1 dependency (CryptoKit lacks secp256k1).
-    /// Compressed 33-byte prefix/length is checked structurally; full on-curve point validation requires an audited libsecp256k1 dependency or local Knots RPC.
-    public let secp256k1CurvePointValidationAvailable: Bool = false
-    public let conformanceClassification: String = "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS"
+    /// Authenticated upstream `bitcoin-core/secp256k1` v0.8.0 `secp256k1_ec_pubkey_parse`-only validation enabled (`INT-04QW` H2).
+    /// Remains strictly offline, non-authoritative, and non-executing (zero signing/broadcast/network authority).
+    public let secp256k1CurvePointValidationAvailable: Bool = true
+    public let conformanceClassification: String = "OFFLINE_NONAUTHORITATIVE_WITH_CURVE_POINT_VALIDATION"
     public let btcChainVerificationStatus: String = "EXTERNAL_UNAVAILABLE_SEPARATE_BTC_WALLET_REQUIRED"
     public let roleKeyOwnershipNote: String = "Existing participant_auth.rs binds MAKER to btcb2_refund_pubkey_hex and TAKER to btc_refund_pubkey_hex; a BTCB2 key does NOT prove BTC wallet ownership."
 }
@@ -111,11 +113,13 @@ public enum SettlementPreflightVerifier {
         }
         let claimPK = try hexToData(claimPubkeyHex)
         let refundPK = try hexToData(refundPubkeyHex)
-        guard claimPK.count == 33 && (claimPK[0] == 0x02 || claimPK[0] == 0x03) else {
-            throw SettlementPreflightError.invalidPubkey("claim_pubkey must be 33-byte compressed secp256k1 pubkey")
+        guard claimPK.count == 33 && (claimPK[0] == 0x02 || claimPK[0] == 0x03),
+              Secp256k1PubkeyValidator.isValidCompressedPubkey(claimPK) else {
+            throw SettlementPreflightError.invalidPubkey("claim_pubkey must be a valid on-curve 33-byte compressed secp256k1 pubkey")
         }
-        guard refundPK.count == 33 && (refundPK[0] == 0x02 || refundPK[0] == 0x03) else {
-            throw SettlementPreflightError.invalidPubkey("refund_pubkey must be 33-byte compressed secp256k1 pubkey")
+        guard refundPK.count == 33 && (refundPK[0] == 0x02 || refundPK[0] == 0x03),
+              Secp256k1PubkeyValidator.isValidCompressedPubkey(refundPK) else {
+            throw SettlementPreflightError.invalidPubkey("refund_pubkey must be a valid on-curve 33-byte compressed secp256k1 pubkey")
         }
         let lockPush = try encodeMinimalScriptNumPush(locktimeBlocks)
 
@@ -274,6 +278,39 @@ public enum SettlementPreflightVerifier {
         claimedCanonicalDigestHex: String? = nil,
         previewIntentSHA256Hex: String? = nil
     ) throws -> OfflineBTCB2SettlementPlanReport {
+        try verifyUnsignedBTCB2SettlementPlanInternal(
+            intent: intent,
+            btcb2ForkAnchor: btcb2ForkAnchor,
+            btcForkAnchor: btcForkAnchor,
+            participantRole: participantRole,
+            claimedCanonicalDigestHex: claimedCanonicalDigestHex,
+            previewIntentSHA256Hex: previewIntentSHA256Hex,
+            curvePointValidator: Secp256k1PubkeyValidator.isValidCompressedPubkeyHex
+        )
+    }
+
+    internal static func verifyUnsignedBTCB2SettlementPlanInternal(
+        intent: CanonicalIntentProjectionV1,
+        btcb2ForkAnchor: String,
+        btcForkAnchor: String,
+        participantRole: TradePreviewParticipantRole,
+        claimedCanonicalDigestHex: String? = nil,
+        previewIntentSHA256Hex: String? = nil,
+        curvePointValidator: ((String) -> Bool)?
+    ) throws -> OfflineBTCB2SettlementPlanReport {
+        guard let validateCurvePoint = curvePointValidator else {
+            throw SettlementPreflightError.curveValidatorUnavailable
+        }
+        for (label, pkHex) in [
+            ("btcb2_claim_pubkey_hex", intent.btcb2ClaimPubkeyHex),
+            ("btcb2_refund_pubkey_hex", intent.btcb2RefundPubkeyHex),
+            ("btc_claim_pubkey_hex", intent.btcClaimPubkeyHex),
+            ("btc_refund_pubkey_hex", intent.btcRefundPubkeyHex)
+        ] {
+            guard validateCurvePoint(pkHex) else {
+                throw SettlementPreflightError.invalidPubkey("\(label) is not a valid on-curve compressed secp256k1 public key")
+            }
+        }
         if let claimed = claimedCanonicalDigestHex, let previewDigest = previewIntentSHA256Hex,
            claimed.lowercased() == previewDigest.lowercased() {
             throw SettlementPreflightError.previewDigestSubstitutionForbidden

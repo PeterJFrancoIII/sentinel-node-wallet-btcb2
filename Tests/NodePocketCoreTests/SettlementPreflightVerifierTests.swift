@@ -55,10 +55,10 @@ final class SettlementPreflightVerifierTests: XCTestCase {
             XCTAssertEqual(fourKeyReport.btcb2P2WSHRegtestAddress, "bcrt1q9rptugtacj7d2274rh4jhguytfcgjzn3a6tqlxg5t5l6gjvs6n8qlfdc02")
             XCTAssertEqual(fourKeyReport.btcP2WSHScriptPubKeyHex, "002065d50ee2971b79714fb1dd5fa03462db14736892002e432cd188472875402bbb")
             XCTAssertEqual(fourKeyReport.btcP2WSHRegtestAddress, "bcrt1qvh2sac5hrduhzna3m406qdrzmv28x6yjqqhyxtx33prjsa2q9wasx7k647")
-            XCTAssertEqual(fourKeyReport.conformanceClassification, "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS")
+            XCTAssertEqual(fourKeyReport.conformanceClassification, "OFFLINE_NONAUTHORITATIVE_WITH_CURVE_POINT_VALIDATION")
             XCTAssertTrue(fourKeyReport.isNonAuthoritative)
             XCTAssertFalse(fourKeyReport.canSignOrBroadcast)
-            XCTAssertFalse(fourKeyReport.secp256k1CurvePointValidationAvailable)
+            XCTAssertTrue(fourKeyReport.secp256k1CurvePointValidationAvailable)
             XCTAssertEqual(fourKeyReport.btcChainVerificationStatus, "EXTERNAL_UNAVAILABLE_SEPARATE_BTC_WALLET_REQUIRED")
 
             // 2. Verify unmodified golden fixture (1074-byte full canonical preimage)
@@ -107,10 +107,10 @@ final class SettlementPreflightVerifierTests: XCTestCase {
                 "bcrt1qgwp2gfd6ykqk6r5anmmhrxhdg0xy8sgvwfdngxx868tpaf0qcerqdx86hw"
             )
 
-            XCTAssertEqual(report.conformanceClassification, "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS")
+            XCTAssertEqual(report.conformanceClassification, "OFFLINE_NONAUTHORITATIVE_WITH_CURVE_POINT_VALIDATION")
             XCTAssertTrue(report.isNonAuthoritative)
             XCTAssertFalse(report.canSignOrBroadcast)
-            XCTAssertFalse(report.secp256k1CurvePointValidationAvailable)
+            XCTAssertTrue(report.secp256k1CurvePointValidationAvailable)
             XCTAssertEqual(report.btcChainVerificationStatus, "EXTERNAL_UNAVAILABLE_SEPARATE_BTC_WALLET_REQUIRED")
         }
     }
@@ -276,7 +276,7 @@ final class SettlementPreflightVerifierTests: XCTestCase {
             btcForkAnchor: Self.btcAnchor,
             participantRole: .maker
         )
-        XCTAssertEqual(p2wshReport.conformanceClassification, "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS")
+        XCTAssertEqual(p2wshReport.conformanceClassification, "OFFLINE_NONAUTHORITATIVE_WITH_CURVE_POINT_VALIDATION")
 
         let withBadSPK = intentStr.replacingOccurrences(
             of: "0014751e76e8199196d454941c45d1b3a323f1433bd6",
@@ -290,23 +290,48 @@ final class SettlementPreflightVerifierTests: XCTestCase {
             participantRole: .maker
         ))
 
-        // 5. Explicit honesty check: on-shape non-curve 33-byte pubkey from supplemental vetted_crypto_invalid_vectors
-        // passes structural prefix/length check only; report MUST stay explicitly classified as
-        // OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS with secp256k1CurvePointValidationAvailable == false.
+        // 5. Real secp256k1 on-curve point validation via authenticated libsecp256k1 v0.8.0 (INT-04QW H2):
+        // Valid 1*G..4*G pass; on-shape non-curve vectors (x >= p, x = 0, x = 5, uncompressed, malformed) MUST fail closed.
+        XCTAssertTrue(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")) // 1*G
+        XCTAssertTrue(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")) // 2*G
+        XCTAssertTrue(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")) // 3*G
+        XCTAssertTrue(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("02e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13")) // 4*G
+
         let nonCurvePubkey = "02ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-        let withNonCurve = intentStr.replacingOccurrences(
-            of: "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-            with: nonCurvePubkey
-        )
-        let nonCurveIntent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: Data(withNonCurve.utf8))
-        let nonCurveReport = try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
-            intent: nonCurveIntent,
+        XCTAssertFalse(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex(nonCurvePubkey))
+        XCTAssertFalse(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("020000000000000000000000000000000000000000000000000000000000000000"))
+        XCTAssertFalse(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("020000000000000000000000000000000000000000000000000000000000000005"))
+        XCTAssertFalse(Secp256k1PubkeyValidator.isValidCompressedPubkeyHex("04" + String(repeating: "11", count: 64)))
+        XCTAssertFalse(Secp256k1PubkeyValidator.isValidCompressedPubkey(Data([0x02] + [UInt8](repeating: 0xff, count: 31))))
+
+        // Reject on-shape non-curve pubkey in ANY of the 4 pubkey fields
+        for field in ["btcb2_claim_pubkey_hex", "btcb2_refund_pubkey_hex", "btc_claim_pubkey_hex", "btc_refund_pubkey_hex"] {
+            var dict = try XCTUnwrap(try JSONSerialization.jsonObject(with: intentData, options: []) as? [String: Any])
+            dict[field] = nonCurvePubkey
+            let badData = try JSONSerialization.data(withJSONObject: dict, options: [])
+            let badIntent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: badData)
+            XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlan(
+                intent: badIntent,
+                btcb2ForkAnchor: Self.btcb2Anchor,
+                btcForkAnchor: Self.btcAnchor,
+                participantRole: .maker
+            )) { err in
+                guard case .invalidPubkey = err as? SettlementPreflightError else {
+                    return XCTFail("Expected invalidPubkey for non-curve \(field), got \(err)")
+                }
+            }
+        }
+
+        // 6. Fail-closed when curve validator is unavailable
+        let validIntent = try JSONDecoder().decode(CanonicalIntentProjectionV1.self, from: intentData)
+        XCTAssertThrowsError(try SettlementPreflightVerifier.verifyUnsignedBTCB2SettlementPlanInternal(
+            intent: validIntent,
             btcb2ForkAnchor: Self.btcb2Anchor,
             btcForkAnchor: Self.btcAnchor,
-            participantRole: .maker
-        )
-        XCTAssertFalse(nonCurveReport.secp256k1CurvePointValidationAvailable)
-        XCTAssertEqual(nonCurveReport.conformanceClassification, "OFFLINE_DERIVATION_ONLY_UNVALIDATED_CURVE_POINTS")
-        XCTAssertFalse(nonCurveReport.canSignOrBroadcast)
+            participantRole: .maker,
+            curvePointValidator: nil
+        )) { err in
+            XCTAssertEqual(err as? SettlementPreflightError, .curveValidatorUnavailable)
+        }
     }
 }
