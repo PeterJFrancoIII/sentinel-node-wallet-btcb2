@@ -10,6 +10,7 @@ public struct WalletLinkSheetView: View {
     public let walletName: String
     public let selectedAddress: String
     public let trustedOrigin: String
+    public let checkpointHeight: Int
     public let chainInstanceId: String
     public let isOperatorAuthenticated: Bool
 
@@ -30,7 +31,8 @@ public struct WalletLinkSheetView: View {
         walletName: String,
         selectedAddress: String,
         trustedOrigin: String,
-        chainInstanceId: String = WalletLinkConstants.canonicalRegtestChainInstanceId,
+        checkpointHeight: Int,
+        chainInstanceId: String,
         isOperatorAuthenticated: Bool,
         initialRecord: WalletLinkPairingRecord? = nil,
         onStartPairing: (() async throws -> WalletLinkPairingRecord)? = nil,
@@ -42,6 +44,7 @@ public struct WalletLinkSheetView: View {
         self.walletName = walletName
         self.selectedAddress = selectedAddress
         self.trustedOrigin = trustedOrigin
+        self.checkpointHeight = checkpointHeight
         self.chainInstanceId = chainInstanceId
         self.isOperatorAuthenticated = isOperatorAuthenticated
         _activeRecord = State(initialValue: initialRecord)
@@ -74,6 +77,7 @@ public struct WalletLinkSheetView: View {
                     infoRow("Trusted Origin", trustedOrigin)
                     infoRow("Operator / Wallet", "\(ownerUsername) / \(walletName)")
                     infoRow("Chain / Network", "\(WalletLinkConstants.supportedChainId) / \(WalletLinkConstants.supportedNetwork)")
+                    infoRow("Checkpoint Height", "\(checkpointHeight)")
                     infoRow("Test Ledger Anchor", chainInstanceId)
                     infoRow("Wallet Address", selectedAddress)
                     if let acct = activeRecord?.accountRef, !acct.isEmpty {
@@ -100,10 +104,13 @@ public struct WalletLinkSheetView: View {
                         HStack {
                             Text("Proof Profile Gate:")
                                 .foregroundColor(.secondary)
-                            Text(rec.verificationStatus.rawValue)
+                            let effectiveStatus: WalletLinkVerificationStatus = (rec.state == .revoked || rec.state == .expired || rec.state == .denied)
+                                ? .unverifiedNoTrading
+                                : rec.verificationStatus
+                            Text(effectiveStatus.rawValue)
                                 .font(.caption)
                                 .bold()
-                                .foregroundColor(rec.verificationStatus == .verified ? .green : .orange)
+                                .foregroundColor(effectiveStatus == .verified ? .green : .orange)
                         }
 
                         if rec.verificationStatus == .unverifiedNoTrading {

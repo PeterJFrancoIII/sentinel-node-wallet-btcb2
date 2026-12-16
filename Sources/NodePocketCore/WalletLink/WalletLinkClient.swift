@@ -1,7 +1,48 @@
 import Foundation
+import Security
 
-/// Delegate enforcing strict fail-closed rejection of all HTTP redirects.
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// Helpers for loading explicit local test CA certificates (PEM/DER) for loopback HTTPS test proxies
+/// without ever disabling TLS certificate or hostname validation.
+public enum WalletLinkTLS {
+    public static func loadCertificate(fromDER derData: Data) throws -> SecCertificate {
+        guard let cert = SecCertificateCreateWithData(nil, derData as CFData) else {
+            throw WalletLinkError.insecureTransport("Invalid DER X.509 certificate data")
+        }
+        return cert
+    }
+
+    public static func loadCertificates(fromPEM pem: String) throws -> [SecCertificate] {
+        let beginMarker = "-----BEGIN CERTIFICATE-----"
+        let endMarker = "-----END CERTIFICATE-----"
+        var certs: [SecCertificate] = []
+        var searchRange = pem.startIndex..<pem.endIndex
+        while let begin = pem.range(of: beginMarker, range: searchRange),
+              let end = pem.range(of: endMarker, range: begin.upperBound..<pem.endIndex) {
+            let b64 = pem[begin.upperBound..<end.lowerBound]
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            guard let der = Data(base64Encoded: b64) else {
+                throw WalletLinkError.insecureTransport("Malformed base64 inside PEM certificate block")
+            }
+            certs.append(try loadCertificate(fromDER: der))
+            searchRange = end.upperBound..<pem.endIndex
+        }
+        guard !certs.isEmpty else {
+            throw WalletLinkError.insecureTransport("No PEM certificate blocks found")
+        }
+        return certs
+    }
+}
+
+/// Delegate enforcing strict fail-closed rejection of all HTTP redirects and proper TLS certificate
+/// + hostname validation (with optional explicit test CA anchors for loopback HTTPS test proxies).
+private final class WalletLinkSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private let trustedAnchorCertificates: [SecCertificate]
+
+    init(trustedAnchorCertificates: [SecCertificate] = []) {
+        self.trustedAnchorCertificates = trustedAnchorCertificates
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -11,21 +52,55 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
     ) {
         completionHandler(nil)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let serverTrust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        // If no explicit test CA anchors are configured, use normal system TLS validation.
+        guard !trustedAnchorCertificates.isEmpty else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        // Explicit test CA trust ONLY, with strict SSL hostname validation enabled.
+        let host = challenge.protectionSpace.host as CFString
+        let sslPolicy = SecPolicyCreateSSL(true, host)
+        SecTrustSetPolicies(serverTrust, sslPolicy)
+        SecTrustSetAnchorCertificates(serverTrust, trustedAnchorCertificates as CFArray)
+        SecTrustSetAnchorCertificatesOnly(serverTrust, true)
+
+        var cfError: CFError?
+        if SecTrustEvaluateWithError(serverTrust, &cfError) {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
 }
 
 /// Minimal outbound HTTPS client implementing `sentinel-wallet-link/v1`
 /// (`POST /api/v1/wallet-link/{start,status,proof,revoke}`).
-/// Enforces trusted configured origin allowlist, normal TLS validation, strict no-redirect,
-/// narrow `Authorization: Bearer <device_credential>` header (no cookies/session), and bounded TTLs.
+/// Enforces trusted configured origin allowlist, normal TLS or explicit test-CA TLS validation with
+/// hostname checking, strict no-redirect, narrow `Authorization: Bearer <device_credential>` header
+/// (no cookies/session), and bounded TTLs.
 public final class WalletLinkClient: @unchecked Sendable {
     public let trustedOrigins: Set<String>
     public let allowLoopbackHTTPForTesting: Bool
     private let session: URLSession
-    private let delegate = NoRedirectSessionDelegate()
+    private let delegate: WalletLinkSessionDelegate
 
     public init(
         trustedOrigins: Set<String>,
         allowLoopbackHTTPForTesting: Bool = false,
+        trustedAnchorCertificates: [SecCertificate] = [],
         timeoutInterval: TimeInterval = 10.0,
         urlSession: URLSession? = nil
     ) throws {
@@ -35,6 +110,7 @@ public final class WalletLinkClient: @unchecked Sendable {
         }
         self.trustedOrigins = normalized
         self.allowLoopbackHTTPForTesting = allowLoopbackHTTPForTesting
+        self.delegate = WalletLinkSessionDelegate(trustedAnchorCertificates: trustedAnchorCertificates)
 
         if let provided = urlSession {
             self.session = provided
@@ -92,6 +168,12 @@ public final class WalletLinkClient: @unchecked Sendable {
         request: WalletLinkStartRequest,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
     ) async throws -> WalletLinkStartResponse {
+        guard WalletLinkConstants.isValidChainInstanceId(request.chainInstanceId) else {
+            throw WalletLinkError.chainInstanceMismatch(
+                expected: "64-lowercase-hex checkpoint block hash",
+                actual: request.chainInstanceId
+            )
+        }
         let (normOrigin, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/start")
         let data = try await postJSON(url: url, body: request, deviceCredential: nil)
         let response: WalletLinkStartResponse
@@ -147,6 +229,17 @@ public final class WalletLinkClient: @unchecked Sendable {
         guard response.pairingId == pairingId else {
             throw WalletLinkError.malformedSchema("Status response pairing_id mismatch")
         }
+        // Reject stale/inconsistent authority on terminal states.
+        if (response.state == .revoked || response.state == .expired || response.state == .denied),
+           response.verificationStatus == .verified {
+            throw WalletLinkError.staleAuthorityRejected("Terminal pairing state '\(response.state.rawValue)' cannot report VERIFIED status.")
+        }
+        // Never accept an opaque signing_message without a typed challenge, and verify byte-for-byte if present.
+        if let challenge = response.challenge {
+            _ = try WalletLinkCanonicalJSON.verifyOptionalServerSigningMessage(response.signingMessage, against: challenge)
+        } else if response.signingMessage != nil {
+            throw WalletLinkError.malformedSchema("Server supplied signing_message without typed challenge")
+        }
         return response
     }
 
@@ -155,6 +248,14 @@ public final class WalletLinkClient: @unchecked Sendable {
         request: WalletLinkProofRequest,
         deviceCredential: String
     ) async throws -> WalletLinkProofResponse {
+        guard request.protocolId == WalletLinkConstants.protocolId else {
+            throw WalletLinkError.invalidChallengeField("Proof request protocol must equal \(WalletLinkConstants.protocolId)")
+        }
+        guard request.sigScheme == WalletLinkConstants.sigSchemeBIP322SimpleP2WPKH else {
+            throw WalletLinkError.proofUnsupported("Unsupported sig_scheme: \(request.sigScheme)")
+        }
+        _ = try WalletLinkCanonicalJSON.validateBIP322SimpleP2WPKHWitnessBase64(request.proofB64)
+
         let (_, url) = try buildEndpointURL(origin: origin, path: "/api/v1/wallet-link/proof")
         let data = try await postJSON(url: url, body: request, deviceCredential: deviceCredential)
         let response: WalletLinkProofResponse
@@ -165,6 +266,10 @@ public final class WalletLinkClient: @unchecked Sendable {
         }
         guard response.pairingId == request.pairingId && response.requestId == request.requestId else {
             throw WalletLinkError.malformedSchema("Proof response pairing_id/request_id mismatch")
+        }
+        if (response.state == .revoked || response.state == .expired || response.state == .denied),
+           (response.verified || response.verificationStatus == .verified) {
+            throw WalletLinkError.staleAuthorityRejected("Terminal pairing state '\(response.state.rawValue)' cannot report active/verified authority.")
         }
         return response
     }

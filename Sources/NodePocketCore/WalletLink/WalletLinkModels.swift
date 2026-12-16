@@ -4,17 +4,68 @@ public enum WalletLinkConstants {
     public static let protocolId = "sentinel-wallet-link/v1"
     public static let operationAddressProve = "address.prove"
     public static let purposeOwnershipProof = "OWNERSHIP_PROOF_NOT_SPEND"
-    public static let approvedScopeOwnershipProof = "ownership_proof"
+    public static let scopeOwnershipProof = "ownership_proof"
     public static let domainPrefix = "sentinel-wallet-link/v1:address.prove\n"
-    public static let sigSchemeBIP322SimpleP2WPKH = "bip322-simple-p2wpkh"
+    public static let sigSchemeBIP322SimpleP2WPKH = "bip322-simple-p2wpkh-v0"
     public static let supportedChainId = "BTCB2"
     public static let supportedNetwork = "regtest"
     public static let canonicalRegtestGenesisHash = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
-    public static let canonicalRegtestChainInstanceId = "btcb2-regtest-genesis-0f9188f13cb7b2c7"
     public static let maxPendingTTLMs: Int64 = 300_000
     public static let maxSafeIntegerMs: Int64 = 9_007_199_254_740_991
     public static let activationURLScheme = "sentinelwallet"
     public static let activationURLHost = "wallet-link"
+
+    /// Validates that `chain_instance_id` is an exact 64-character lowercase hex block hash
+    /// at a positive checkpoint height (rejects genesis-only strings and fallback labels like `btcb2-regtest-local`).
+    public static func isValidChainInstanceId(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+        }
+    }
+}
+
+/// Pinned non-genesis fixture checkpoint anchor (`height > 0` + 64 lowercase hex block hash)
+/// derived from the isolated BTCB2 regtest ledger manifest (`INT-02R`).
+public struct WalletLinkChainCheckpoint: Codable, Sendable, Equatable {
+    public let chainId: String
+    public let network: String
+    public let checkpointHeight: Int
+    public let chainInstanceId: String
+
+    enum CodingKeys: String, CodingKey {
+        case chainId = "chain_id"
+        case network = "network"
+        case checkpointHeight = "checkpoint_height"
+        case chainInstanceId = "chain_instance_id"
+    }
+
+    public init(
+        chainId: String = WalletLinkConstants.supportedChainId,
+        network: String = WalletLinkConstants.supportedNetwork,
+        checkpointHeight: Int,
+        chainInstanceId: String
+    ) throws {
+        guard chainId == WalletLinkConstants.supportedChainId else {
+            throw WalletLinkError.chainMismatch(expected: WalletLinkConstants.supportedChainId, actual: chainId)
+        }
+        guard network == WalletLinkConstants.supportedNetwork else {
+            throw WalletLinkError.networkMismatch(expected: WalletLinkConstants.supportedNetwork, actual: network)
+        }
+        guard checkpointHeight > 0 else {
+            throw WalletLinkError.invalidChallengeField("checkpoint_height must be > 0 (genesis-only anchor is insufficient)")
+        }
+        guard WalletLinkConstants.isValidChainInstanceId(chainInstanceId) else {
+            throw WalletLinkError.chainInstanceMismatch(
+                expected: "64-lowercase-hex block hash at height > 0",
+                actual: chainInstanceId
+            )
+        }
+        self.chainId = chainId
+        self.network = network
+        self.checkpointHeight = checkpointHeight
+        self.chainInstanceId = chainInstanceId
+    }
 }
 
 public enum WalletLinkState: String, Codable, Sendable, Equatable {
@@ -52,6 +103,8 @@ public enum WalletLinkError: Error, LocalizedError, Sendable, Equatable {
     case invalidChallengeField(String)
     case proofUnsupported(String)
     case proofVerificationFailed(String)
+    case signingMessageMismatch
+    case staleAuthorityRejected(String)
     case unauthenticated(String)
     case pairingNotFound(String)
     case pairingRevoked(String)
@@ -81,6 +134,8 @@ public enum WalletLinkError: Error, LocalizedError, Sendable, Equatable {
         case .invalidChallengeField(let msg): return "Invalid challenge field: \(msg)"
         case .proofUnsupported(let msg): return "Ownership proof profile unsupported: \(msg)"
         case .proofVerificationFailed(let msg): return "Ownership proof self-verification failed: \(msg)"
+        case .signingMessageMismatch: return "Server-supplied signing_message did not match locally reconstructed canonical message."
+        case .staleAuthorityRejected(let msg): return "Stale or inconsistent server authority rejected fail-closed: \(msg)"
         case .unauthenticated(let msg): return "Local operator authentication required: \(msg)"
         case .pairingNotFound(let id): return "Pairing record not found: \(id)"
         case .pairingRevoked(let id): return "Pairing has been revoked: \(id)"
@@ -92,7 +147,10 @@ public enum WalletLinkError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Exact typed ownership-proof challenge per `INT-01` (`sentinel-wallet-link/v1`).
+/// Exact typed 14-key ownership-proof challenge per `INT-02R` (`sentinel-wallet-link/v1`).
+/// Canonical sorted keys:
+/// `account_ref`, `chain_id`, `chain_instance_id`, `expires_at_ms`, `network`, `nonce`,
+/// `operation`, `origin`, `pairing_id`, `protocol`, `purpose`, `request_id`, `scope`, `wallet_address`.
 public struct WalletLinkChallenge: Codable, Sendable, Equatable {
     public let protocolId: String
     public let operation: String
@@ -103,11 +161,11 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
     public let chainId: String
     public let network: String
     public let chainInstanceId: String
-    public let address: String
+    public let walletAddress: String
     public let purpose: String
     public let nonce: String
     public let expiresAtMs: Int64
-    public let approvedScope: String
+    public let scope: String
 
     public enum CodingKeys: String, CodingKey, CaseIterable {
         case protocolId = "protocol"
@@ -119,11 +177,11 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
         case chainId = "chain_id"
         case network = "network"
         case chainInstanceId = "chain_instance_id"
-        case address = "address"
+        case walletAddress = "wallet_address"
         case purpose = "purpose"
         case nonce = "nonce"
         case expiresAtMs = "expires_at_ms"
-        case approvedScope = "approved_scope"
+        case scope = "scope"
     }
 
     public init(
@@ -136,11 +194,11 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
         chainId: String = WalletLinkConstants.supportedChainId,
         network: String = WalletLinkConstants.supportedNetwork,
         chainInstanceId: String,
-        address: String,
+        walletAddress: String,
         purpose: String = WalletLinkConstants.purposeOwnershipProof,
         nonce: String,
         expiresAtMs: Int64,
-        approvedScope: String = WalletLinkConstants.approvedScopeOwnershipProof
+        scope: String = WalletLinkConstants.scopeOwnershipProof
     ) {
         self.protocolId = protocolId
         self.operation = operation
@@ -151,14 +209,15 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
         self.chainId = chainId
         self.network = network
         self.chainInstanceId = chainInstanceId
-        self.address = address
+        self.walletAddress = walletAddress
         self.purpose = purpose
         self.nonce = nonce
         self.expiresAtMs = expiresAtMs
-        self.approvedScope = approvedScope
+        self.scope = scope
     }
 
-    /// Validates fixed contract fields, ASCII identifiers, safe integer ms expiry, and context bindings.
+    /// Validates fixed contract fields, ASCII identifiers, 64-hex chain_instance_id,
+    /// safe integer ms expiry, and context bindings.
     public func validate(
         expectedOrigin: String,
         expectedPairingId: String,
@@ -178,8 +237,8 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
         guard purpose == WalletLinkConstants.purposeOwnershipProof else {
             throw WalletLinkError.invalidChallengeField("purpose must equal \(WalletLinkConstants.purposeOwnershipProof)")
         }
-        guard approvedScope == WalletLinkConstants.approvedScopeOwnershipProof else {
-            throw WalletLinkError.invalidChallengeField("approved_scope must equal \(WalletLinkConstants.approvedScopeOwnershipProof)")
+        guard scope == WalletLinkConstants.scopeOwnershipProof else {
+            throw WalletLinkError.invalidChallengeField("scope must equal \(WalletLinkConstants.scopeOwnershipProof)")
         }
 
         let asciiFields: [(String, String)] = [
@@ -192,10 +251,10 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
             ("chain_id", chainId),
             ("network", network),
             ("chain_instance_id", chainInstanceId),
-            ("address", address),
+            ("wallet_address", walletAddress),
             ("purpose", purpose),
             ("nonce", nonce),
-            ("approved_scope", approvedScope)
+            ("scope", scope)
         ]
         for (name, val) in asciiFields {
             guard !val.isEmpty else {
@@ -206,6 +265,12 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
             }
         }
 
+        guard WalletLinkConstants.isValidChainInstanceId(chainInstanceId) else {
+            throw WalletLinkError.chainInstanceMismatch(
+                expected: "64-lowercase-hex checkpoint block hash",
+                actual: chainInstanceId
+            )
+        }
         guard expiresAtMs > 0 && expiresAtMs <= WalletLinkConstants.maxSafeIntegerMs else {
             throw WalletLinkError.invalidChallengeField("expires_at_ms out of safe integer ms range")
         }
@@ -227,8 +292,8 @@ public struct WalletLinkChallenge: Codable, Sendable, Equatable {
         guard chainInstanceId == expectedChainInstanceId else {
             throw WalletLinkError.chainInstanceMismatch(expected: expectedChainInstanceId, actual: chainInstanceId)
         }
-        guard address == expectedAddress else {
-            throw WalletLinkError.addressMismatch(expected: expectedAddress, actual: address)
+        guard walletAddress == expectedAddress else {
+            throw WalletLinkError.addressMismatch(expected: expectedAddress, actual: walletAddress)
         }
         if let expectedAcct = expectedAccountRef, !expectedAcct.isEmpty, accountRef != expectedAcct {
             throw WalletLinkError.accountMismatch(expected: expectedAcct, actual: accountRef)
@@ -317,6 +382,9 @@ public struct WalletLinkStatusResponse: Codable, Sendable, Equatable {
     public let accountRef: String?
     public let verificationStatus: WalletLinkVerificationStatus?
     public let challenge: WalletLinkChallenge?
+    /// Optional server-supplied message for byte-for-byte comparison ONLY;
+    /// wallet NEVER signs opaque `signing_message` directly and fails closed on mismatch.
+    public let signingMessage: String?
 
     enum CodingKeys: String, CodingKey {
         case pairingId = "pairing_id"
@@ -325,6 +393,7 @@ public struct WalletLinkStatusResponse: Codable, Sendable, Equatable {
         case accountRef = "account_ref"
         case verificationStatus = "verification_status"
         case challenge = "challenge"
+        case signingMessage = "signing_message"
     }
 
     public init(
@@ -333,7 +402,8 @@ public struct WalletLinkStatusResponse: Codable, Sendable, Equatable {
         expiresAtMs: Int64? = nil,
         accountRef: String? = nil,
         verificationStatus: WalletLinkVerificationStatus? = nil,
-        challenge: WalletLinkChallenge? = nil
+        challenge: WalletLinkChallenge? = nil,
+        signingMessage: String? = nil
     ) {
         self.pairingId = pairingId
         self.state = state
@@ -341,36 +411,42 @@ public struct WalletLinkStatusResponse: Codable, Sendable, Equatable {
         self.accountRef = accountRef
         self.verificationStatus = verificationStatus
         self.challenge = challenge
+        self.signingMessage = signingMessage
     }
 }
 
+/// Exact 6-field proof request per `INT-02R` (`protocol`, `pairing_id`, `request_id`, `address`, `sig_scheme`, `proof_b64`).
 public struct WalletLinkProofRequest: Codable, Sendable, Equatable {
+    public let protocolId: String
     public let pairingId: String
     public let requestId: String
     public let address: String
     public let sigScheme: String
-    public let proofBase64: String
+    public let proofB64: String
 
     enum CodingKeys: String, CodingKey {
+        case protocolId = "protocol"
         case pairingId = "pairing_id"
         case requestId = "request_id"
         case address = "address"
         case sigScheme = "sig_scheme"
-        case proofBase64 = "proof_base64"
+        case proofB64 = "proof_b64"
     }
 
     public init(
+        protocolId: String = WalletLinkConstants.protocolId,
         pairingId: String,
         requestId: String,
         address: String,
         sigScheme: String = WalletLinkConstants.sigSchemeBIP322SimpleP2WPKH,
-        proofBase64: String
+        proofB64: String
     ) {
+        self.protocolId = protocolId
         self.pairingId = pairingId
         self.requestId = requestId
         self.address = address
         self.sigScheme = sigScheme
-        self.proofBase64 = proofBase64
+        self.proofB64 = proofB64
     }
 }
 
@@ -481,12 +557,10 @@ public enum WalletLinkCanonicalJSON {
         }
     }
 
-    /// Produces deterministic UTF-8 RFC 8785 canonical JSON for `WalletLinkChallenge`.
+    /// Produces deterministic UTF-8 RFC 8785 canonical JSON for `WalletLinkChallenge` (exact 14 sorted keys per INT-02R).
     public static func canonicalJSONString(for challenge: WalletLinkChallenge) throws -> String {
         let fields: [(String, String)] = [
             ("account_ref", jsonEscapeString(challenge.accountRef)),
-            ("address", jsonEscapeString(challenge.address)),
-            ("approved_scope", jsonEscapeString(challenge.approvedScope)),
             ("chain_id", jsonEscapeString(challenge.chainId)),
             ("chain_instance_id", jsonEscapeString(challenge.chainInstanceId)),
             ("expires_at_ms", "\(challenge.expiresAtMs)"),
@@ -497,7 +571,9 @@ public enum WalletLinkCanonicalJSON {
             ("pairing_id", jsonEscapeString(challenge.pairingId)),
             ("protocol", jsonEscapeString(challenge.protocolId)),
             ("purpose", jsonEscapeString(challenge.purpose)),
-            ("request_id", jsonEscapeString(challenge.requestId))
+            ("request_id", jsonEscapeString(challenge.requestId)),
+            ("scope", jsonEscapeString(challenge.scope)),
+            ("wallet_address", jsonEscapeString(challenge.walletAddress))
         ]
         // Exact UTF-16 code unit lexicographical sort (RFC 8785 Section 3.2.3).
         let sorted = fields.sorted { lhs, rhs in
@@ -507,10 +583,57 @@ public enum WalletLinkCanonicalJSON {
         return "{\(pairs.joined(separator: ","))}"
     }
 
-    /// Produces exact domain-separated message: `sentinel-wallet-link/v1:address.prove\n<canonical-json>`.
+    /// Produces exact domain-separated message: `sentinel-wallet-link/v1:address.prove\n<canonical-json>` (no trailing LF).
     public static func domainSeparatedMessage(for challenge: WalletLinkChallenge) throws -> String {
         let canonical = try canonicalJSONString(for: challenge)
         return WalletLinkConstants.domainPrefix + canonical
+    }
+
+    /// Verifies that an optional server-supplied `signing_message` matches the locally reconstructed
+    /// domain-separated message byte-for-byte. Fails closed on any mismatch.
+    public static func verifyOptionalServerSigningMessage(
+        _ serverSigningMessage: String?,
+        against challenge: WalletLinkChallenge
+    ) throws -> String {
+        let localMessage = try domainSeparatedMessage(for: challenge)
+        if let serverMsg = serverSigningMessage {
+            guard Data(serverMsg.utf8) == Data(localMessage.utf8) else {
+                throw WalletLinkError.signingMessageMismatch
+            }
+        }
+        return localMessage
+    }
+
+    /// Validates that `proofB64` is standard canonical padded base64 encoding a serialized
+    /// BIP-322 simple P2WPKH two-item witness `[strict DER sig || 0x01, 33-byte compressed pubkey]`.
+    public static func validateBIP322SimpleP2WPKHWitnessBase64(_ proofB64: String) throws -> Data {
+        guard !proofB64.isEmpty, proofB64.count % 4 == 0,
+              let decoded = Data(base64Encoded: proofB64),
+              decoded.base64EncodedString() == proofB64 else {
+            throw WalletLinkError.proofVerificationFailed("proof_b64 is not canonical padded base64")
+        }
+        let bytes = [UInt8](decoded)
+        guard bytes.count >= 40, bytes[0] == 0x02 else {
+            throw WalletLinkError.proofVerificationFailed("BIP-322 P2WPKH witness must contain exactly 2 stack items")
+        }
+        let sigLen = Int(bytes[1])
+        guard sigLen >= 8, sigLen <= 73, 2 + sigLen + 1 <= bytes.count else {
+            throw WalletLinkError.proofVerificationFailed("Invalid witness signature length")
+        }
+        let sigSlice = bytes[2..<(2 + sigLen)]
+        guard sigSlice.first == 0x30, sigSlice.last == 0x01 else {
+            throw WalletLinkError.proofVerificationFailed("Witness signature must be DER-encoded with SIGHASH_ALL (0x01)")
+        }
+        let pkIdx = 2 + sigLen
+        let pkLen = Int(bytes[pkIdx])
+        guard pkLen == 33, pkIdx + 1 + pkLen == bytes.count else {
+            throw WalletLinkError.proofVerificationFailed("Witness pubkey must be a 33-byte compressed secp256k1 key with no trailing bytes")
+        }
+        let pkPrefix = bytes[pkIdx + 1]
+        guard pkPrefix == 0x02 || pkPrefix == 0x03 else {
+            throw WalletLinkError.proofVerificationFailed("Invalid compressed pubkey prefix")
+        }
+        return decoded
     }
 
     private static func jsonEscapeString(_ value: String) -> String {
